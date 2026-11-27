@@ -395,21 +395,32 @@ string generate_turn_escape_contract() {
 extern void diag(const string& msg, const char* color);
 
 // Read the base system prompt file: $LIM_CONFIG_DIR/prompt, falling back to
-// the legacy $HOME/prompt. Returns the file contents (possibly empty) and,
-// if 'found' is non-null, sets it to whether a prompt file was opened.
+// the legacy $HOME/prompt. If $LIM_PROMPT is set (non-empty), it overrides
+// those locations and is the sole prompt file. Returns the file contents
+// (possibly empty) and, if 'found' is non-null, sets it to whether a prompt
+// file was opened.
 string read_prompt_file(bool* found) {
   if (found) *found = false;
   string prompt;
-  ifstream prompt_file(LIM_CONFIG_DIR + "/prompt");
-  if (!prompt_file.is_open()) {
-    prompt_file.open(HOME + "/prompt");
+
+  vector<string> candidates;
+  const char* env_prompt = getenv("LIM_PROMPT");
+  if (env_prompt && env_prompt[0]) {
+    candidates.push_back(env_prompt);
+  } else {
+    candidates.push_back(LIM_CONFIG_DIR + "/prompt");
+    candidates.push_back(HOME + "/prompt");
   }
-  if (prompt_file.is_open()) {
+
+  for (const auto& path : candidates) {
+    ifstream prompt_file(path);
+    if (!prompt_file.is_open()) continue;
     stringstream buffer;
     buffer << prompt_file.rdbuf();
     prompt = buffer.str();
     prompt_file.close();
     if (found) *found = true;
+    break;
   }
   return prompt;
 }
