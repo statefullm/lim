@@ -64,8 +64,6 @@ extern ofstream token_log;
 extern int chatbot_mode;
 extern std::ofstream tps_log;
 extern void write_tps_header();
-extern std::string g_dummy_thought_text;
-
 // HOME is declared as extern std::string HOME in network.h
 
 // --- Command table: single source of truth for dispatch, alias blocking, and help ---
@@ -297,12 +295,11 @@ public:
     const llama_context_params& cparams,
     const vector<llama_token>& system_tokens,
     const string& system_prompt_text,
-    bool use_dummy_thought,
     SessionState& state
     ) : ctx_(ctx), vocab_(vocab), smpl_(smpl), batch_(batch),
         n_past_(n_past), cparams_(cparams), system_tokens_(system_tokens),
         system_prompt_text_(system_prompt_text),
-        use_dummy_thought_(use_dummy_thought), state_(state),
+        state_(state),
         g_auto_continue_depth_(0)
   {
     // Fixed for the session's lifetime: a process started from a pipe stays a
@@ -1109,7 +1106,6 @@ private:
   // (and so "prompt file not found, reusing cached prompt" keeps the old
   // pair instead of mixing new text with old tokens).
   string system_prompt_text_;
-  bool use_dummy_thought_;
   SessionState& state_;
 
   map<string, string> aliases_;
@@ -1430,8 +1426,7 @@ ChatSession::Command ChatSession::handle_command(const string& input) {
 // Shared by feed_user_message (a typed prompt) and the /remind turn (run()
 // expands "/remind" to the system prompt text before the feed, so this sees
 // plain text): optional turn-end close (the previous turn was interrupted)
-// + user turn + assistant prefill + dummy thought stub when thinking is
-// suppressed (LIM_THINKING=0).  Keeps the canonical conversation text
+// + user turn + assistant prefill.  Keeps the canonical conversation text
 // (benchmark modes 1/2) in lockstep.  Returns false if the turn does not fit
 // in the context or the feed fails -- in both cases nothing is fed.
 bool ChatSession::feed_new_user_turn(const string& input) {
@@ -1447,14 +1442,6 @@ bool ChatSession::feed_new_user_turn(const string& input) {
   string turn_text;
   if (maintains_conversation_text() && !state_.conversation_text.empty()) {
     turn_text = new_user_turn_text(turn_was_closed, input);
-  }
-
-  // If using dummy thought, append the thinking block as content tokens.
-  if (use_dummy_thought_) {
-    string think_block = g_model_tokens.think_start + "\n" + g_dummy_thought_text + "\n" + g_model_tokens.think_end + "\n";
-    auto think_tok = common_tokenize(ctx_, think_block, false, true);
-    tokens.insert(tokens.end(), think_tok.begin(), think_tok.end());
-    if (!turn_text.empty()) turn_text += think_block;
   }
 
   if (n_past_ + (int)tokens.size() >= (int)cparams_.n_ctx) {
@@ -4275,10 +4262,9 @@ bool run_chat_session(
   const llama_context_params& cparams,
   const vector<llama_token>& system_tokens,
   const string& system_prompt_text,
-  bool use_dummy_thought,
   SessionState& state
   ) {
   ChatSession session(ctx, vocab, smpl, batch, n_past, cparams,
-                      system_tokens, system_prompt_text, use_dummy_thought, state);
+                      system_tokens, system_prompt_text, state);
   return session.run();
 }

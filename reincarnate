@@ -1,2 +1,2 @@
-Explain everything needed to continue the current session without any prior knowledge, including the goal and the files to modify. Tell the llm to proceed incrementally, including how to compile, and that userprompt is read-only until otherwise directed.
+Within the remaining limited context, explain everything needed to continue the current session without any prior knowledge, including the goal and the files to modify. Tell the llm to proceed incrementally, including how to compile, and that userprompt is read-only until otherwise directed.
 

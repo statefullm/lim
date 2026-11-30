@@ -117,9 +117,6 @@ bool run_chat_session(
   // benchmark modes 1/2)
   const std::string& system_prompt_text,
 
-  // Configuration
-  bool use_dummy_thought,
-
   // Session state (consolidated into a single struct)
   SessionState& state
   );

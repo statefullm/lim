@@ -131,7 +131,7 @@ alias think='source $LIM_CONFIG_DIR/think'
 alias instruct='source $LIM_CONFIG_DIR/instruct'
 alias quick='source $LIM_CONFIG_DIR/quick'
 
-# Only in real terminals (SSH, su). lim's exec_shell sources .bashrc on
+# Only in real terminals (SSH, su). LIM's exec_shell sources .bashrc on
 # every command to inject the env, so without this guard the hook would
 # run (and print) inside every LLM tool call. VS Code terminals
 # (TERM_PROGRAM=vscode) are re-exec'd shells whose original shell already

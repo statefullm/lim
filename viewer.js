@@ -2108,6 +2108,13 @@
                             var body = document.createElement('div');
                             body.className = 'think-body';
                             wrapperDiv.appendChild(body);
+
+                            // LIM_THINK_EXPAND=0: start think blocks collapsed
+                            // (still expandable) rather than expanded while
+                            // streaming.  The '1' state is what the re-render
+                            // path preserves, so the collapse survives full
+                            // re-renders too.
+                            if (LIM_THINK_EXPAND === 0) collapseThinkBlock(wrapperDiv);
                         }
                         // for LLM text, .think-body for think blocks).
                         progressiveRender(wrapperDiv, i);
@@ -2482,6 +2489,13 @@
         // literal), contains no backticks, and parses as math; 0 = never render
         // inline $...$.  Code regions are never treated as math in either mode.
         var LIM_INLINE_LATEX_ENABLED = 1;
+
+        // LIM_THINK_EXPAND: overridden by limServer.py (from
+        // lim.viewer_config, written by lim).  1 = default: think blocks
+        // render expanded while streaming and auto-collapse once thinking
+        // is done.  0 = render think blocks collapsed from the start (still
+        // expandable).
+        var LIM_THINK_EXPAND = 1;
 
         // LIM_WS_TOKEN: read from the page URL's fragment (#token=...).
         // The browser never sends fragments to the server, so the token is

@@ -30,7 +30,7 @@ LIM avoids this by design: it runs locally as a single persistent process where 
 
 ```
 +-------------+     +---------------+     +---------------+
-|  Your TTY   |<--->|   lim (C++)   |<--->|  llama.cpp    |
+|  Your TTY   |<--->|   LIM (C++)   |<--->|  llama.cpp    |
 | (readline)  |     |  controller   |     |  inference    |
 +-------------+     +-------+-------+     +---------------+
                             |
@@ -44,7 +44,7 @@ LIM avoids this by design: it runs locally as a single persistent process where 
 ```
 
 - **`lim`**: The C++ binary. Handles the REPL, KV-cache management, tool dispatch, and signal handling.
-- **`limServer.py`**: An optional Python WebSocket server that streams output to a browser via the FIFO in `$LIM_CONFIG_DIR`. It is a long-lived service: the first lim session that needs it starts it on demand, and it survives across lim sessions (exit or crash) so the browser connection persists.
+- **`limServer.py`**: An optional Python WebSocket server that streams output to a browser via the FIFO in `$LIM_CONFIG_DIR`. It is a long-lived service: the first LIM session that needs it starts it on demand, and it survives across LIM sessions (exit or crash) so the browser connection persists.
 
 ---
 
@@ -85,7 +85,7 @@ All auto-detected values can be overridden via environment variables:
 | `GGML_CUDA` | Force CUDA on/off | `make GGML_CUDA=off` for CPU-only |
 | `GGML_HIPBLAS` | Enable ROCm/HIP build | `make GGML_HIPBLAS=on` |
 
-To clean only the llama build artifacts without touching lim:
+To clean only the llama build artifacts without touching LIM:
 
 ```bash
 make llama-clean
@@ -197,7 +197,7 @@ Substitute your username for `$USER`:
 $USER ALL=(root) NOPASSWD: /usr/local/bin/aishare-helper
 ```
 
-**Set `ptrace_scope`.** While `lim` is running, `aishare` requires `kernel.yama.ptrace_scope` of 1-3 (at `0` it refuses to run, and `lim` warns at startup). Check with `cat /proc/sys/kernel/yama/ptrace_scope`; to set it persistently:
+**Set `ptrace_scope`.** While LIM is running, `aishare` requires `kernel.yama.ptrace_scope` of 1-3 (at `0` it refuses to run, and LIM warns at startup). Check with `cat /proc/sys/kernel/yama/ptrace_scope`; to set it persistently:
 
 ```bash
 echo "kernel.yama.ptrace_scope = 1" | sudo tee /etc/sysctl.d/60-yama-ptrace.conf && sudo sysctl --system
@@ -225,7 +225,7 @@ Add this to the `~/.bashrc` of `$LIM_AI_USER`:
 alias coder='lim ~/models/Qwen3.8-27B-Q6_K.gguf'
 ```
 
-Replace the model path with whichever GGUF you want to use. Then, before running `coder`, connect to the LIM server `$LIM_HOST`. The `-L` forward carries the browser viewer: the server listens on `127.0.0.1` only, so from your laptop the viewer is at the URL lim prints (see **Browser Output** -- the page needs a per-server-start connection token, so the bare `viewer.html` no longer connects):
+Replace the model path with whichever GGUF you want to use. Then, before running `coder`, connect to the LIM server `$LIM_HOST`. The `-L` forward carries the browser viewer: the server listens on `127.0.0.1` only, so from your laptop the viewer is at the URL LIM prints (see **Browser Output** -- the page needs a per-server-start connection token, so the bare `viewer.html` no longer connects):
 
 ```bash
 ssh -a -L 8765:localhost:8765 $LIM_AI_USER@$LIM_HOST
@@ -249,7 +249,7 @@ Add this function to *your* `~/.bashrc`:
 coder() { sudo -iu $LIM_AI_USER sh -c "cd \"$PWD\"; lim ~/models/Qwen3.8-27B-Q6_K.gguf $*"; }
 ```
 
-You can then start lim as user `$LIM_AI_USER` in your current directory:
+You can then start LIM as user `$LIM_AI_USER` in your current directory:
 
 ```bash
 coder
@@ -399,8 +399,7 @@ Set via `LIM_OUTPUT`:
 | `LIM_REPETITION_PENALTY` | `1.0` | Repetition penalty multiplier (1.0 = no penalty) |
 | `LIM_SEED` | *(auto)* | Random seed for reproducibility (default: random) |
 | `LIM_TEMPERATURE` | `0.7` | Sampling temperature (set to `0` for deterministic/greedy decoding). At `0` LIM also omits the wall-clock timestamp from the system prompt (the only session-varying prompt content), making runs byte-reproducible; the model does not know the current date/time in this mode -- pass it explicitly in the prompt if needed. |
-| `LIM_THINKING` | `1` | Set to `0` to suppress thinking blocks via a pre-filled stub for faster throughput. Not recommended for math or complex reasoning tasks, as it can cause incorrect answers by skipping intermediate steps. |
-| `LIM_DUMMY_THOUGHT` | *(built-in)* | Pre-filled stub used when `LIM_THINKING=0`. Leave unset to use the built-in default, set to an empty string to emit an empty thinking block (Qwen 3.8's "no thinking" signal), or set to any other string. |
+| `LIM_THINK_EXPAND` | `1` | Set to `0` to render think blocks collapsed from the start (still expandable) in the browser viewer, instead of expanded while streaming. Display only -- the model still generates thinking, and console output is unchanged. A tab that is already open keeps the value it loaded with: after relaunching LIM with a different value, reload the tab (see **Browser Output**). |
 | `LIM_ESCAPE_CONTRACT` | `0` | Set to `1` to include the reserved-token escape contract in the system prompt (the mechanism itself is always active; this only controls whether the LLM sees the explicit rules). Skipped when the base prompt file is empty. |
 | `LIM_INLINE_LATEX` | `1` | Set to `0` to disable inline KaTeX rendering in the browser viewer. In default mode, inline `$...$` candidates are validated before rendering: a math delimiter never abuts whitespace, backticks never appear in math, and the candidate must parse as KaTeX. Code spans / fenced blocks are never treated as math. Block-level `$$...$$` math always renders. |
 | `LIM_TOP_K` | `20` | Keep only the top_k most likely tokens (applied after the penalty sampler, before top_p / min_p / temperature) |
@@ -427,9 +426,9 @@ LIM runs as the dedicated `$LIM_AI_USER` account (default `ai`). Within that acc
 The practical consequences:
 
 - **File write access** is limited to directories where the `$LIM_AI_USER` group has write permission (read access is broader -- the LLM can read anything the user can). Use `aishare` to grant write access to new project directories and files. Files created by the LLM are owned by `$LIM_AI_USER:$LIM_AI_USER` with group read/write permissions (via `umask 0002`), so your personal user can access them directly since it is a member of the `$LIM_AI_USER` group.
-- **Shell commands** executed via the `exec_shell` tool run as user `$LIM_AI_USER`. They inherit that user's PATH and environment, and run in the directory where lim was launched (a `cd` inside a command is local to that command).
+- **Shell commands** executed via the `exec_shell` tool run as user `$LIM_AI_USER`. They inherit that user's PATH and environment, and run in the directory where LIM was launched (a `cd` inside a command is local to that command).
 - **Git integration**: The AI can clone public repos and commit locally, but should not be given the authentication needed to push changes back to remote repositories. Shared repos' gitdirs are moved into a pinned, protected store ([SECURITY.md](SECURITY.md)) so a planted hook or a rewritten local config cannot execute as you on your next commit.
-- **Working directory** is confined to the `$LIM_AI_USER` home: lim refuses to start from, or to `/cd` or `/load` into, a directory outside it.
+- **Working directory** is confined to the `$LIM_AI_USER` home: LIM refuses to start from, or to `/cd` or `/load` into, a directory outside it.
 
 [SECURITY.md](SECURITY.md) documents the threat model and how each defense works -- the gitdir store, the git wrapper, the `aishare` suspension, and the sudo helper.
 
@@ -563,7 +562,7 @@ If the model starts *simulating* the conversation inside its thinking block -- a
 
 LIM survives terminal disconnection. When your SSH connection drops, the pty sends SIGHUP to the session, which LIM ignores. The session, KV-cache, and any in-flight generation continue; the browser keeps streaming (default `LIM_OUTPUT=2`).
 
-To reconnect, open a new terminal on the host and run `relim`. If lim does not respond as soon as reptyr takes the terminal, press Ctrl+C: it is forwarded to lim and wakes it, and the terminal reinitializes automatically on the first input. A detached lim auto-saves when stopped with `kill`.
+To reconnect, open a new terminal on the host and run `relim`. If LIM does not respond as soon as reptyr takes the terminal, press Ctrl+C: it is forwarded to LIM and wakes it, and the terminal reinitializes automatically on the first input. A detached LIM auto-saves when stopped with `kill`.
 
 Note: `relim` needs a patched `reptyr` -- vanilla 0.10.0 can hang silently when attaching a multithreaded target. `reptyr-attach-retry.patch` fixes the hang. Build it from the [official source](https://github.com/nelhage/reptyr) (tag `reptyr-0.10.0`) with the patch, and install the binary ahead of any packaged `reptyr` in PATH.
 
@@ -575,26 +574,18 @@ When a turn **crosses 90% of the context window**, LIM stores an extra mid-turn 
 
 By default (`LIM_OUTPUT=2`), LIM streams output to a browser via WebSocket. The server listens on `127.0.0.1` only, so the viewer is reachable from the machine itself or through an SSH tunnel.
 
-The page requires a per-server-start connection token, so load the tokenized URL lim prints (also stored at `$LIM_CONFIG_DIR/lim.viewer_url`, mode 0640, readable only by you and `$LIM_AI_USER`):
+LIM writes the page-level viewer settings to `$LIM_CONFIG_DIR/lim.viewer_config` at startup, and the server splices the `LIM_INLINE_LATEX` and `LIM_THINK_EXPAND` values into the served `viewer.js` when the page loads. The splice is per page load, so the browser must be reloaded for a new setting to take effect.
 
-```
-http://localhost:8765/viewer.html#token=...
-```
+The viewer requires a connection token that changes each time the server starts.
 
-while the server is running -- from your local browser over the tunnel when remote (the port follows `LIM_PORT`; if the tunnel's local side uses a different port, set `LIM_VIEWER_URL`). The token rides in the URL's `#` fragment, which the browser never sends to the server; the `/ws` handshake must present it with a matching `Origin`. A bare `viewer.html` cannot subscribe, and other local users cannot read the 0640 URL file.
-
-The token changes each time the server starts (reboot, `/reset`, or a replaced FIFO node) -- an old page or token no longer connects. Only on the first session after a reboot (no server yet) must you start lim before loading the URL; afterwards the server is already running, so the page can be loaded -- or left open -- before lim starts.
-
-If lim starts with the viewer not connected, it prints the URL and waits before the first decode; the session proceeds as soon as the page loads. Ctrl+C gives up the wait: with `LIM_OUTPUT=3` it proceeds with both outputs, otherwise browser output is disabled for the session and re-enables if the viewer connects later.
-
-The Python server (`limServer.py`) is a persistent service: started on first need by the first lim session (pinned to efficiency cores on hybrid CPUs) and outliving lim sessions. It reads from a FIFO at `$LIM_CONFIG_DIR/lim.fifo` and broadcasts to all connected WebSocket clients, so the browser tab stays connected across lim restarts -- each new session (restart or `/clear`) streams a `-- Session N --` divider above the previous session's output. The only reload is after a reboot or a closed tab. If the server stops -- or is left reading a deleted/replaced FIFO node -- a fresh server takes its place with a fresh token; load the URL its lim prints (or `cat $LIM_CONFIG_DIR/lim.viewer_url`).
+The Python server (`limServer.py`) is a persistent service: started on first need by the first LIM session (pinned to efficiency cores on hybrid CPUs) and outliving LIM sessions. It reads from a FIFO at `$LIM_CONFIG_DIR/lim.fifo` and broadcasts to all connected WebSocket clients, so the browser tab stays connected across LIM restarts -- each new session (restart or `/clear`) streams a `-- Session N --` divider above the previous session's output. The connection's only reload is after a reboot or a closed tab. If the server stops -- or is left reading a deleted/replaced FIFO node -- a fresh server takes its place with a fresh token; load the URL its LIM prints.
 
 ### VS Code Extension
 
 The LIM Workspace extension provides a convenient way to set up your workspace: it creates an integrated terminal and opens a browser viewer once the server is ready.
 
 The extension does two things:
-- **Opens a browser** at the tokenized viewer URL (see **Browser Output**): it reads `lim.viewer_url` from the server's `$LIM_CONFIG_DIR` (its own environment, else the `LIM_CONFIG_DIR=...` line in `$LIM_AI_USER`'s `~/.bashrc`, else the default `~/.config/lim`), directly from disk when local, over SSH when remote, after waiting for the server. If it cannot read the file, it opens the bare page, which tells you to load the URL lim printed.
+- **Opens a browser** at the tokenized viewer URL (see **Browser Output**): it reads `lim.viewer_url` from the server's `$LIM_CONFIG_DIR` (its own environment, else the `LIM_CONFIG_DIR=...` line in `$LIM_AI_USER`'s `~/.bashrc`, else the default `~/.config/lim`), directly from disk when local, over SSH when remote, after waiting for the server. If it cannot read the file, it opens the bare page, which tells you to load the URL LIM printed.
 - **Creates a terminal** at `$HOME`. If `$LIM_HOST` is set and remote, it SSHs into that host as user `$LIM_AI_USER` with a port forward for the viewer (`ssh -L <port>:localhost:<port>`); otherwise it opens a local shell.
 
 You then run your `coder` alias in that terminal as usual.
@@ -676,7 +667,7 @@ LIM expects the Docling binary at `~/venv/bin/docling-serve` and starts it on po
 
 ### "FIFO not found" or browser output fails
 
-The FIFO at `$LIM_CONFIG_DIR/lim.fifo` persists across sessions: it is owned by the persistent browser server (started on first use), which keeps the FIFO open for as long as it is running. If the node is removed while the server is alive, the server keeps reading the old, deleted inode and browser output goes nowhere -- but lim detects this: at startup and on `/reset` it compares the FIFO inode it writes to against the inodes the server holds open (via `/proc/<pid>/fd`), and when they differ it tears the stale server down and starts a fresh one on the current node. Afterwards, reconnect by loading the URL the new server's lim prints (the fresh server uses a fresh token). Ensure `aiohttp` is installed: `pip3 install aiohttp`.
+The FIFO at `$LIM_CONFIG_DIR/lim.fifo` persists across sessions: it is owned by the persistent browser server (started on first use), which keeps the FIFO open for as long as it is running. If the node is removed while the server is alive, the server keeps reading the old, deleted inode and browser output goes nowhere -- but LIM detects this: at startup and on `/reset` it compares the FIFO inode it writes to against the inodes the server holds open (via `/proc/<pid>/fd`), and when they differ it tears the stale server down and starts a fresh one on the current node. Afterwards, reconnect by loading the URL the new server's LIM prints (the fresh server uses a fresh token). Ensure `aiohttp` is installed: `pip3 install aiohttp`.
 
 ### "SearxNG connection failed"
 
@@ -698,10 +689,10 @@ make GGML_CUDA=off
 
 ### Browser viewer shows nothing / won't connect
 
-1. The page is served by the persistent browser server, so it must be running before the page can load. If it is (the common case), just load or reload the viewer page using the URL lim printed (or `cat $LIM_CONFIG_DIR/lim.viewer_url`), or press **Ctrl+2** / **Ctrl+Shift+R** in VS Code (which re-reads the token). If it is not -- only right after a machine reboot -- start lim first; it starts the server on first need and prints the URL.
+1. The page is served by the persistent browser server, so it must be running before the page can load. If it is (the common case), just load or reload the viewer page using the URL LIM printed (or `cat $LIM_CONFIG_DIR/lim.viewer_url`), or press **Ctrl+2** / **Ctrl+Shift+R** in VS Code (which re-reads the token). If it is not -- only right after a machine reboot -- start LIM first; it starts the server on first need and prints the URL.
 2. Check that nothing else is using port 8765 (or your custom `LIM_PORT`) -- on the LIM host for the server, or locally when using a tunnel.
-3. The server binds to `127.0.0.1` only: from another machine, establish the tunnel (`ssh -L 8765:localhost:8765 $LIM_AI_USER@$LIM_HOST`) and load the URL lim printed. If the tunnel's local side uses a different port, set `LIM_VIEWER_URL` (the printed URL already uses it).
-4. A page loaded without the token -- a bare `viewer.html`, or a URL from before the last server start -- reports that it cannot connect: load the current URL lim prints, or `cat $LIM_CONFIG_DIR/lim.viewer_url`.
+3. The server binds to `127.0.0.1` only: from another machine, establish the tunnel (`ssh -L 8765:localhost:8765 $LIM_AI_USER@$LIM_HOST`) and load the URL LIM printed. If the tunnel's local side uses a different port, set `LIM_VIEWER_URL` (the printed URL already uses it).
+4. A page loaded without the token -- a bare `viewer.html`, or a URL from before the last server start -- reports that it cannot connect: load the current URL LIM prints, or `cat $LIM_CONFIG_DIR/lim.viewer_url`.
 
 ### "detected dubious ownership in repository"
 

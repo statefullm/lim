@@ -19,12 +19,35 @@ FIFO_PATH = os.path.join(LIM_CONFIG_DIR, "lim.fifo")
 # Configurable port via environment variable (default: 8765)
 LIM_PORT = int(os.environ.get('LIM_PORT', '8765'))
 
-# Viewer inline-LaTeX flag, normalized once to a literal '0'/'1': disabled only
-# when LIM_INLINE_LATEX is exactly '0', enabled otherwise (including unset).
-# One value shared by serve_viewer (HTML) and serve_viewer_js (JS) so the two
-# agree, and safe to splice into viewer.js (it can never be anything but
-# '0' or '1', so no script can be injected through it).
-LIM_INLINE_LATEX = '0' if os.environ.get('LIM_INLINE_LATEX', '1') == '0' else '1'
+# Viewer-facing settings (LIM_INLINE_LATEX and LIM_THINK_EXPAND, the raw lim
+# values), written by lim at session start to
+# LIM_CONFIG_DIR/lim.viewer_config -- the single source of truth.  The server
+# is persistent, so it must NOT read these from its own environment: the
+# server's env is fixed at its (first) startup and goes stale when a later lim
+# launches with different values (the bug the config file fixes).  lim, fresh
+# from the shell every launch, rewrites the file; the server re-reads it on
+# every page/JS load, so a browser reload picks up the current values without
+# a server restart.  Defaults below apply only when the file is absent (a
+# standalone server with no lim session yet).
+VIEWER_CONFIG_PATH = os.path.join(LIM_CONFIG_DIR, "lim.viewer_config")
+
+def read_viewer_config():
+    cfg = {'LIM_INLINE_LATEX': '1', 'LIM_THINK_EXPAND': '1'}
+    try:
+        with open(VIEWER_CONFIG_PATH, 'r') as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                key, _, val = line.partition('=')
+                cfg[key.strip()] = val.strip()
+    except OSError:
+        pass  # file absent/unreadable -> defaults
+    # Normalize each value to a literal '0'/'1': safe to splice into
+    # viewer.js (it can never be anything else, so no script can be injected
+    # through it).  Shared by serve_viewer (HTML) and serve_viewer_js (JS) so
+    # the two always agree.
+    return {k: ('0' if v == '0' else '1') for k, v in cfg.items()}
 
 # Random token: delivered in the page URL's fragment (#token=...), which the
 # browser never sends to the server, and required for the /ws upgrade.  It is
@@ -215,7 +238,9 @@ async def serve_viewer(request):
 
     The LIM_INLINE_LATEX flag now lives in viewer.js (see serve_viewer_js),
     but the auto-render <script> line still has to be removed here when LaTeX
-    is disabled so it doesn't mangle $HOME etc.
+    is disabled so it doesn't mangle $HOME etc.  The flag is read from
+    lim.viewer_config (one source of truth, written by lim) so it tracks the
+    current lim, not this server's stale startup env.
     """
     script_path = Path(__file__).resolve()
     viewer_html_path = script_path.parent / 'viewer.html'
@@ -227,7 +252,7 @@ async def serve_viewer(request):
         content = f.read()
 
     # When LaTeX is disabled, remove auto-render so it doesn't mangle $HOME etc.
-    if LIM_INLINE_LATEX == '0':
+    if read_viewer_config()['LIM_INLINE_LATEX'] == '0':
         content = content.replace(
             '    <script defer src="libs/auto-render.min.js"></script>\n',
             '',
@@ -240,13 +265,16 @@ async def serve_viewer(request):
     )
 
 async def serve_viewer_js(request):
-    """Serve viewer.js, injecting the LIM_INLINE_LATEX setting.
+    """Serve viewer.js, injecting the viewer settings.
 
     The app script was moved out of viewer.html so the page's script-src can
-    be 'self' (no 'unsafe-inline').  The LIM_INLINE_LATEX_ENABLED default in
-    the file is overridden here, exactly as serve_viewer used to do for HTML.
-    The /ws token is deliberately not injected here: it rides in the page
-    URL's fragment, so the served JS stays token-free (issue 8).
+    be 'self' (no 'unsafe-inline').  The LIM_INLINE_LATEX_ENABLED and
+    LIM_THINK_EXPAND defaults in the file are overridden here from
+    lim.viewer_config (the one source of truth, written by lim) -- read per
+    request so a browser reload tracks the current lim, not this server's
+    stale startup env.  The /ws token is deliberately not injected here: it
+    rides in the page URL's fragment, so the served JS stays token-free
+    (issue 8).
     """
     script_path = Path(__file__).resolve()
     viewer_js_path = script_path.parent / 'viewer.js'
@@ -257,10 +285,15 @@ async def serve_viewer_js(request):
     with open(viewer_js_path, 'r') as f:
         content = f.read()
 
-    # Override the default LIM_INLINE_LATEX_ENABLED value (module-level '0'/'1').
+    # Override the defaults with the current values from lim.viewer_config.
+    cfg = read_viewer_config()
     content = content.replace(
         "var LIM_INLINE_LATEX_ENABLED = 1;",
-        "var LIM_INLINE_LATEX_ENABLED = " + LIM_INLINE_LATEX + ";",
+        "var LIM_INLINE_LATEX_ENABLED = " + cfg['LIM_INLINE_LATEX'] + ";",
+    )
+    content = content.replace(
+        "var LIM_THINK_EXPAND = 1;",
+        "var LIM_THINK_EXPAND = " + cfg['LIM_THINK_EXPAND'] + ";",
     )
 
     return web.Response(

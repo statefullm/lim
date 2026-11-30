@@ -88,11 +88,6 @@ void diag(const string& msg, const char* color) {
 // Model path -- set in main(), read by session.cc for V1 cache writes.
 std::string g_model_path;
 
-// Built-in default phrasing for the dummy-thought stub (LIM_THINKING=0), used
-// when LIM_DUMMY_THOUGHT is unset.
-static const char* DEFAULT_DUMMY_THOUGHT = "The user wants a direct answer. I will output the requested data immediately without preamble.";
-std::string g_dummy_thought_text;
-
 // Values recorded in the .tps header block. Set once in main() after model
 // load; write_tps_header() re-emits the block for every new session
 // (startup, /clear, /reincarnate) so that all .tps files carry the full
@@ -300,7 +295,7 @@ int main(int argc, char ** argv) {
   float repetition_penalty = 1.0f;
   float frequency_penalty = 0.0f;
   uint32_t seed = LLAMA_DEFAULT_SEED;
-  bool use_dummy_thought = false;
+  int think_expand = 1;  // LIM_THINK_EXPAND: 1 = expanded while streaming (default); 0 = collapsed from the start
   {
     const char* env;
     // New names win over legacy aliases (LIM_TEMP, LIM_PENALTY_*) if both are set.
@@ -318,17 +313,12 @@ int main(int argc, char ** argv) {
     else if ((env = getenv("LIM_PENALTY_FREQ")) != nullptr) frequency_penalty = atof(env);
     if ((env = getenv("LIM_SEED")) != nullptr) seed = (uint32_t)strtoul(env, nullptr, 10);
 
-    // LIM_THINKING: set to 0 to suppress thinking blocks for faster throughput.
-    // Not recommended for math or complex reasoning tasks.
-    if ((env = getenv("LIM_THINKING")) != nullptr) {
-      use_dummy_thought = (atoi(env) == 0);
+    // LIM_THINK_EXPAND: display only. 0 renders think blocks collapsed from
+    // the start (still expandable) in the browser viewer. The effective value
+    // is written to the viewer config block below.
+    if ((env = getenv("LIM_THINK_EXPAND")) != nullptr && atoi(env) == 0) {
+      think_expand = 0;
     }
-
-    // LIM_DUMMY_THOUGHT: override the dummy-thought stub text (LIM_THINKING=0).
-    // Unset -> built-in default phrasing. Explicitly empty -> empty thinking block
-    // (Qwen 3.8's "no thinking" signal). Otherwise use the given string as-is.
-    env = getenv("LIM_DUMMY_THOUGHT");
-    g_dummy_thought_text = (env != nullptr) ? env : DEFAULT_DUMMY_THOUGHT;
   }
 
   const char* debug_env = getenv("LIM_DEBUG");
@@ -389,6 +379,33 @@ int main(int argc, char ** argv) {
   if (!open_session_logs(log_index)) {
     cerr << "Error: Failed to open log file. The directory isn't writeable by user ai." << endl;
     return 1;
+  }
+
+  // Write the viewer config: the single source of truth for the values that
+  // shape what the persistent limServer serves to the browser.  The server is
+  // long-lived, so it must NOT read these from its own environment -- the
+  // server's env is fixed at its (first) startup and goes stale when a later
+  // lim launches with different values (the LIM_INLINE_LATEX staleness bug
+  // that persisted once the server was made persistent).  lim, fresh from the
+  // shell every launch, is authoritative: it writes the current values here,
+  // and the server re-reads this file on every page/JS load, so a browser
+  // reload picks up the current values with no server restart.
+  {
+    const char* inline_latex = getenv("LIM_INLINE_LATEX");
+    int latex = (inline_latex != nullptr && strcmp(inline_latex, "0") == 0) ? 0 : 1;
+    // The raw env values: the viewer interprets LIM_THINK_EXPAND itself
+    // (0 = render think blocks collapsed from the start, expandable).
+    mkdir(LIM_CONFIG_DIR.c_str(), 0775);
+    string cfg_tmp = LIM_CONFIG_DIR + "/lim.viewer_config.tmp";
+    string cfg = LIM_CONFIG_DIR + "/lim.viewer_config";
+    {
+      std::ofstream f(cfg_tmp);
+      if (f) {
+        f << "LIM_INLINE_LATEX=" << latex << "\n"
+          << "LIM_THINK_EXPAND=" << think_expand << "\n";
+      }
+    }
+    std::rename(cfg_tmp.c_str(), cfg.c_str());  // atomic: no torn read by the server
   }
 
   // Initialize the fast stream pipe
@@ -856,7 +873,7 @@ int main(int argc, char ** argv) {
   // --- Run the main chat session loop ---
   run_chat_session(
     ctx, vocab, smpl, batch, n_past, cparams,
-    system_tokens, system_prompt, use_dummy_thought,
+    system_tokens, system_prompt,
     state
   );
 
