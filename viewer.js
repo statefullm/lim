@@ -2184,6 +2184,9 @@
         /*  WebSocket connection                                              */
         /* ------------------------------------------------------------------ */
 
+        // The /ws connection (set by connect()).
+        var wsConn = null;
+
         function connect() {
             const pageHost = window.location.host;
             const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -2195,6 +2198,7 @@
                 return;
             }
             let ws = new WebSocket(proto + '//' + pageHost + '/ws?token=' + encodeURIComponent(LIM_WS_TOKEN));
+            wsConn = ws;
 
             ws.onopen = () => {
                 statusDiv.textContent = speedInfo || 'Ready';
@@ -2246,9 +2250,9 @@
                             pendingType = null;
                         }
                         // Remember this prefix; create the segment lazily when content arrives.
-                        // SEG_TURN_END is a control signal, not a content type -- set a
-                        // flag but do NOT use it as pendingType (so subsequent prefixes
-                        // in the same frame still work normally).
+                        // Control signals set their flag/state and are never used as
+                        // pendingType (so subsequent prefixes in the same frame still
+                        // work normally).
                         if (ch === SEG_TURN_END) {
                             turnEnded = true;
                         } else {

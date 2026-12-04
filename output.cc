@@ -2,6 +2,7 @@
 #include "parsers.h"
 #include "tokens.h"
 #include "network.h"
+#include "signals.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,11 +21,23 @@ const char SEG_HTML       = '\x04';  // Any other raw HTML (tool results, user i
 const char SEG_SPEED      = '\x05';  // Speed/context diagnostic for status bar
 const char SEG_THINK      = '\x06';  // Think/reasoning block content
 const char SEG_TURN_END   = '\x07';  // Generation complete signal for viewer
+const char SEG_AUDIO      = '\x08';  // Audio output toggle (payload "on"/"off")
+const char SEG_TURN_NOTIFY = '\x09'; // Turn-displayed request: the server
+                                     // replies on lim.events once the turn's
+                                     // last segment has reached the browser
 
 // --- FIFO / Pipe Management ---
 int pipe_fd = -1;
 static string g_fifo_path;
 const char* FIFO_PATH = nullptr;  // set in init_output_stream()
+
+// The server -> lim event FIFO: the server writes one byte the moment a
+// turn's last segment has been released to the browser (the request rides
+// the main FIFO behind the turn's text, so its reply means the display
+// caught up).  lim only reads (O_RDONLY); a stale node (server restart)
+// reads as EOF, which fails open to the prompt.
+int events_fd = -1;
+static string g_events_path;
 
 // --- Output Mode Control ---
 bool g_browser_warning_suppressed = false;
@@ -57,6 +70,19 @@ bool should_output_think_blocks() {
   return mode == 1 || mode == 2 || mode == 3;
 }
 
+// Clean-exit signal: the SEG_AUDIO "off" command -- the same command the
+// in-session /audio off sends, so the server's single off path handles the
+// exit (fail-open: release the held text unspoken, stop playback).  Audio
+// is per-session: the next session starts off (lim asserts it at startup),
+// so the exit just closes this session's gate.  atexit covers every clean
+// exit path (/quit, /exit, SIGTERM graceful quit, EOF).
+static void session_exit_signal() {
+  if (pipe_fd >= 0 && should_output_to_browser()) {
+    static const char exit_seg[] = "\x08off";
+    pipe_write(exit_seg, sizeof(exit_seg) - 1);
+  }
+}
+
 void init_output_stream() {
   // The FIFO and inter-process marker files live in LIM_CONFIG_DIR
   // (user-owned, under the user's home) so other local users cannot
@@ -80,6 +106,20 @@ void init_output_stream() {
     // nodes created with a looser mode.
     fchmod(pipe_fd, 0660);
   }
+
+  // The event FIFO (lim.events): opened non-blocking so startup never
+  // waits for the server; leftover bytes (a previous lim's request, if
+  // any survived) are dropped so a stale event can never satisfy a wait.
+  g_events_path = LIM_CONFIG_DIR + "/lim.events";
+  mkfifo(g_events_path.c_str(), 0660);
+  events_fd = open(g_events_path.c_str(), O_RDONLY | O_NONBLOCK);
+  if (events_fd >= 0) {
+    fchmod(events_fd, 0660);
+    char stale;
+    while (read(events_fd, &stale, 1) > 0) { }
+  }
+
+  atexit(session_exit_signal);
 }
 
 static void ensure_pipe_open() {
@@ -260,4 +300,55 @@ void stream_think(const string& text) {
   string payload(1, SEG_THINK);
   payload += escaped;
   pipe_write(payload.c_str(), payload.length());
+}
+
+void stream_audio(const string& state) {
+  if (!should_output_to_browser()) return;
+  string payload(1, SEG_AUDIO);
+  payload += state;
+  pipe_write(payload.c_str(), payload.length());
+}
+
+void wait_prompt_ready() {
+  if (!should_output_to_browser() || events_fd < 0) return;
+
+  // The request rides the main FIFO behind the item that triggers it (the
+  // turn's last segment, or a /audio command), so when the server's
+  // in-order consumer dequeues it, that item has already been processed
+  // (the whole turn released to the browser, or the /audio [TTS] line
+  // printed); the server then writes one byte on lim.events, which wakes
+  // the poll below.
+  const char notify = SEG_TURN_NOTIFY;
+  pipe_write(&notify, 1);
+
+  // Drop interrupts that arrived before the wait (their effects were
+  // already handled upstream -- e.g. the generation-stop path -- or
+  // reset by the next turn).
+  char c;
+  while (read(g_interrupt_pipe[0], &c, 1) > 0) { }
+
+  // One blocking poll, no timeout: the wait is woken only by a real
+  // event -- the server's reply byte (the turn is displayed), a byte on
+  // the interrupt pipe (Ctrl+C / SIGTERM: the handler wrote it, possibly
+  // on a worker thread), or EOF/hangup (the server is gone -- fail open
+  // to the prompt).  EINTR from an unrelated signal (e.g. SIGCHLD) is
+  // not an event: re-block, unless its handler already asked for the
+  // prompt.
+  pollfd pfds[2];
+  pfds[0].fd = events_fd;
+  pfds[0].events = POLLIN;
+  pfds[1].fd = g_interrupt_pipe[0];
+  pfds[1].events = POLLIN;
+  const int nfds = (g_interrupt_pipe[0] >= 0) ? 2 : 1;
+  int r;
+  do {
+    r = poll(pfds, nfds, -1);
+  } while (r < 0 && errno == EINTR && !stop_generation && !g_quit_requested);
+  if (r < 0) return;
+  if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+    ssize_t n = read(events_fd, &c, 1);
+    if (n <= 0) return;       // EOF (or error): the server is gone -- fail open
+  }
+  // Interrupt pipe: drain so a stale byte cannot satisfy a later wait.
+  while (read(g_interrupt_pipe[0], &c, 1) > 0) { }
 }

@@ -67,9 +67,9 @@ extern void write_tps_header();
 // HOME is declared as extern std::string HOME in network.h
 
 // --- Command table: single source of truth for dispatch, alias blocking, and help ---
-enum class Cmd : int { NONE, QUIT, CLEAR, RESET, REINCARNATE, REMIND, CONTINUE, SAVE, RESTORE, DELETE, HELP, UNDO, CD };
+enum class Cmd : int { NONE, QUIT, CLEAR, RESET, REINCARNATE, REMIND, CONTINUE, SAVE, RESTORE, DELETE, HELP, UNDO, CD, AUDIO };
 
-enum class ArgType { NONE, PATH };
+enum class ArgType { NONE, PATH, ONOFF };
 
 // Outcome of a /load restore (ChatSession::perform_restore): Ok = restored
 // (fast or slow), Cancelled = the user bailed at the Restore> checkpoint
@@ -131,6 +131,7 @@ static const struct CmdInfo {
   { "load",         Cmd::RESTORE,     ArgType::PATH,   "Load session from <path>.save (at startup or after /clear); --checkpoints skips the fast cache" },
   { "delete",       Cmd::DELETE,      ArgType::PATH,   "Delete <path>.save and its fast cache" },
   { "help",         Cmd::HELP,        ArgType::NONE,   "Show this help message" },
+  { "audio",        Cmd::AUDIO,       ArgType::ONOFF,  "Toggle spoken audio output in the browser server (on/off)" },
 };
 
 // --- Load aliases from ~/.lim_aliases ---
@@ -320,6 +321,7 @@ private:
   string delete_path_;
   string cd_path_;
   bool restore_checkpoints_ = false;  // /load <path> --checkpoints
+  bool audio_on_ = false;  // /audio <on|off>
   // Track if the previous turn was a manual save, so /quit can skip redundant auto-save
   bool prev_was_save_ = false;
   // The startup session divider is deferred until the first prompt or /load
@@ -1418,6 +1420,18 @@ ChatSession::Command ChatSession::handle_command(const string& input) {
         return Command::NONE;
       }
       return static_cast<Command>(c->cmd);
+
+    case ArgType::ONOFF:
+      save_prefix_.clear();
+      restore_path_.clear();
+      audio_on_ = false;
+      if (arg == "on") {
+        audio_on_ = true;
+      } else if (arg != "off") {
+        diag("/audio takes 'on' or 'off'", "\033[31m");
+        return Command::NONE;
+      }
+      return static_cast<Command>(c->cmd);
   }
   return Command::NONE;
 }
@@ -1642,6 +1656,16 @@ TokenGenerator::Result ChatSession::generate_response(bool is_correction_gen) {
   if (!gen_result_.ctx_limit_interrupt && !gen_result_.thinking_sim_abort &&
       !gen_result_.has_tool_call && !gen_result_.stuck_in_tool_call) {
     pipe_write(&SEG_TURN_END, 1);
+    // Defer the return to the user prompt until the browser has the whole
+    // turn -- but only while audio is on: with audio off the server
+    // releases every paragraph immediately, so the browser already has
+    // the turn and the prompt must not be gated on the event round-trip.
+    // An interrupted turn skips the wait: the user just pressed Ctrl+C
+    // and wants the prompt now (the remainder displays with the next
+    // turn, in order).
+    if (audio_on_ && !stop_generation) {
+      wait_prompt_ready();
+    }
   }
 
   generated_text_ = gen_result_.text;
@@ -2315,6 +2339,11 @@ void ChatSession::replay_browser_transcript() {
     const char soh = 0x01;
     pipe_write(&soh, 1);
   }
+  // Emulate the "/audio off, /load, /audio on" ritual automatically: mute for
+  // the duration of the replay so the rebuilt transcript is rendered, not
+  // spoken (the viewer's render-chunk uplink follows the broadcast audio
+  // state), then restore the user's audio setting when the replay is done.
+  stream_audio("off");
 
   // Walk the conversation block by block.  prev_assistant holds the previous
   // block's response so a tool-result box can be summarized from the tool
@@ -2362,6 +2391,7 @@ void ChatSession::replay_browser_transcript() {
     }
     pos = block_end;
   }
+  stream_audio(audio_on_ ? "on" : "off");
 }
 
 void ChatSession::replay_assistant_content(const string& text) {
@@ -3092,6 +3122,11 @@ bool ChatSession::run() {
     }
   }
 
+  // Assert the per-session audio default: the server is persistent and
+  // may still be on from a previous (crashed) session; every session
+  // starts silent (audio is the in-session /audio on opt-in).
+  stream_audio("off");
+
   // The session announcement is deferred (announce_session_if_pending)
   // until the first prompt or /load: a CLI restore that chdirs to a save's
   // directory re-bases the session number, so the number isn't known yet.
@@ -3534,6 +3569,27 @@ bool ChatSession::run() {
       diag("Terminal Reset Successfully", "\033[32m");
       continue;
     }
+    if (last_cmd_ == Command::AUDIO) {
+      // The BROWSER SERVER speaks the LLM text while it is on (server-side
+      // Kokoro): the toggle rides the FIFO as a SEG_AUDIO payload that
+      // limServer handles.  Audio needs the browser output path: with
+      // LIM_OUTPUT=0/1 nothing reaches the server, so there is nothing to
+      // speak.
+      if (!should_output_to_browser()) {
+        diag("/audio: browser output is disabled (LIM_OUTPUT=0 or 1); the spoken audio needs it.", "\033[33m");
+        continue;
+      }
+
+      stream_audio(audio_on_ ? "on" : "off");
+      log_entry("SYSTEM", string("Audio output ") + (audio_on_ ? "on" : "off"));
+      diag("Audio output " + string(audio_on_ ? "enabled" : "disabled"), "\033[1;32m");
+      // Defer the prompt until the server has printed its [TTS] line: the
+      // request rides the FIFO behind the SEG_AUDIO command, so the server
+      // prints the line first and only then replies on lim.events -- the
+      // prompt lands after the line, not on its line (no stray return).
+      wait_prompt_ready();
+      continue;
+    }
     if (last_cmd_ == Command::REMIND) {
       // Re-send the full system prompt, unescaped, as an ordinary user
       // turn so the LLM re-anchors to its instructions.  It is sent by
@@ -3693,6 +3749,8 @@ bool ChatSession::run() {
         // Append argument hint based on ArgType.
         if (c.arg == ArgType::PATH) {
           cmd_col += " <path>";
+        } else if (c.arg == ArgType::ONOFF) {
+          cmd_col += " <on|off>";
         }
 
         // Expand $LIM_CONFIG_DIR in description.

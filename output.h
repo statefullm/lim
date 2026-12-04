@@ -13,9 +13,12 @@ extern const char SEG_HTML;      // Any other raw HTML (tool results, user input
 extern const char SEG_SPEED;     // Speed/context diagnostic for status bar
 extern const char SEG_THINK;     // Think/reasoning block content (scrollable box with KaTeX)
 extern const char SEG_TURN_END;  // Generation complete signal for viewer
+extern const char SEG_AUDIO;     // Audio output toggle (payload "on"/"off")
+extern const char SEG_TURN_NOTIFY;  // Server: notify me when this turn is fully displayed
 
 // --- FIFO / Pipe Management ---
 extern int pipe_fd;
+extern int events_fd;  // server -> lim event FIFO (lim.events), read-only
 extern const char* FIFO_PATH;
 
 // --- Output Mode Control ---
@@ -37,6 +40,20 @@ void stream(const std::string& raw_token);
 void stream_html(const std::string& html);
 void stream_speed(const std::string& speed_text);
 void stream_think(const std::string& text);
+void stream_audio(const std::string& state);  // state: "on" or "off"
+
+// Defer the return to the user prompt until the server has caught up:
+// send the display-caught-up request (SEG_TURN_NOTIFY), which rides the
+// main FIFO behind the item that triggers it (the turn's last segment,
+// or a /audio command), and block (one poll, no timeout -- woken only
+// by the server's write on lim.events, by the SIGINT/SIGTERM interrupt
+// pipe, or by EOF) until the server confirms.  By the time the server
+// dequeues the request, that item has already been processed -- the
+// whole turn released to the browser, or the /audio [TTS] line printed
+// -- so the prompt lands after it, never on its line.  Ctrl+C/SIGTERM
+// cancel the wait; a dead server fails open to the prompt.  No-op with
+// browser output off.
+void wait_prompt_ready();
 
 // --- Console Output Helpers ---
 // Track whether stdout ended with a newline, so callers can ensure clean line breaks.

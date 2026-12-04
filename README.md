@@ -55,6 +55,7 @@ LIM avoids this by design: it runs locally as a single persistent process where 
 2. Python 3 with `aiohttp` for the browser server: `pip3 install aiohttp`.
 3. A GGUF model file (e.g., Qwen, Llama, Mistral).
 4. Optional: [SearXNG](https://github.com/searxng/searxng) for web search and [Docling](https://github.com/DS4SD/docling) for PDF reading. LIM auto-starts them on demand; override the commands with `LIM_SEARXNG_CMD` / `LIM_DOCLING_CMD` (see **Web Search & PDF Setup** below).
+5. Optional: spoken audio output (`/audio on`): the browser server speaks the LLM output with Kokoro-82M (Python `kokoro-onnx` + `sounddevice`), voice `af_bella`; pair your speakers/Bluetooth with the server machine (see **Audio Output** below).
 
 > **Note:** llama.cpp is bundled as a git subrepo with four in-tree patches (kept as `*.patch` files): recurrent state checkpointing for instant `/undo` on hybrid models, UTF-8 robustness, MTP support (`LIM_MTP` on `qwen4exp`), and Q8_0 KV flash-attention.
 
@@ -505,6 +506,7 @@ The prompt uses GNU readline in callback mode with `select()` polling instead of
 | `/quit <path>` or `/exit <path>` | Named save with fast cache to `<path>.save`, then exit the session. Accepts the same path format as `/save`. |
 | `/load <path> [--checkpoints]` | Load a saved session from within the current session. Must be used immediately after `/clear`: fails if any conversation tokens have been added since the clear. Accepts the same path format as `/save`: `.save` is appended automatically if not already present. Uses the fast cache when available, falling back to a re-decode that first offers checkpoint selection at a `Restore>` prompt. `--checkpoints` skips the fast cache (forcing the prompt). A full restore still auto-writes the fast cache; a partial (checkpoint-selected) restore does not. |
 | `/delete <path>` | Delete a save file and any associated fast cache entry. Accepts the same path format as `/save`: `.save` is appended automatically if not already present. |
+| `/audio <on|off>` | Toggle spoken audio output: the browser server speaks the LLM text aloud with Kokoro-82M (`af_bella`), pacing the display to the speech, paragraph by paragraph (see **Audio Output**). Think blocks are displayed but never spoken. Requires browser output (`LIM_OUTPUT=2` or `3`); every session starts with audio off. |
 | `/help` | Display a summary of all available commands. |
 
 ### Save and Restore
@@ -579,6 +581,21 @@ LIM writes the page-level viewer settings to `$LIM_CONFIG_DIR/lim.viewer_config`
 The viewer requires a connection token that changes each time the server starts.
 
 The Python server (`limServer.py`) is a persistent service: started on first need by the first LIM session (pinned to efficiency cores on hybrid CPUs) and outliving LIM sessions. It reads from a FIFO at `$LIM_CONFIG_DIR/lim.fifo` and broadcasts to all connected WebSocket clients, so the browser tab stays connected across LIM restarts -- each new session (restart or `/clear`) streams a `-- Session N --` divider above the previous session's output. The connection's only reload is after a reboot or a closed tab. If the server stops -- or is left reading a deleted/replaced FIFO node -- a fresh server takes its place with a fresh token; load the URL its LIM prints.
+
+### Audio Output
+
+`/audio on` makes **the browser server** speak the LLM's output with **Kokoro-82M** (voice `af_bella`), and the audio comes out of the server machine's own audio device -- pair your speakers or Bluetooth (A2DP) there. The browser page is a pure display: it sends nothing and does no TTS of its own.
+
+Synchronization: with audio on, the display is paced to the speech, paragraph by paragraph -- the page shows each paragraph just before its audio starts, with a pause of about 0.5 s between paragraphs (the first `/audio on` loads the model, a couple of seconds). A new prompt never waits for the previous turn's audio: the rest of that turn is shown unspoken and the new response is spoken as it arrives. `/audio off` likewise releases the rest of the current turn unspoken. With audio on the terminal follows the server: `/audio on`/`/audio off` shows the `>>>` prompt only after the server's `[TTS]` line, and a finished turn shows the prompt only once the whole turn has reached the page, so the browser and the terminal never fall out of step. With audio off the prompt returns immediately, as without this feature.
+
+Properties:
+
+- **Per-session**: every LIM session starts with audio off (LIM asserts it at startup and on clean exit); `/audio on` is the in-session opt-in. A server restart also starts with audio off.
+- **Server-side dependencies** (loaded lazily, on the first `/audio on`): `pip3 install kokoro-onnx sounddevice`. Model, voices, and voice come from `LIM_TTS_MODEL` / `LIM_TTS_VOICES` / `LIM_VOICE` (defaults `~/kokoro-v1.0.onnx`, `~/voices-v1.0.bin`, `af_bella`); long-paragraph piece size from `LIM_TTS_MAX_CHARS` (default 1000). If the load fails, the page shows a one-time notice, audio stays off, and the text renders as usual.
+- **Think blocks are displayed but never spoken.**
+- **Requires browser output** (`LIM_OUTPUT=2` or `3`); with `LIM_OUTPUT=0`/`1` the toggle is refused.
+- **Restoring a session (`/load`) never speaks the transcript**: the rebuild renders silently.
+- **Fail-open**: `/audio off`, LIM exit, and a dead audio device (after repeated failed playbacks) all release the remaining text immediately, unspoken -- a dead device must never wedge the display; the next `/audio on` retries the device.
 
 ### VS Code Extension
 

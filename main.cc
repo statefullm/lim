@@ -395,6 +395,9 @@ int main(int argc, char ** argv) {
     int latex = (inline_latex != nullptr && strcmp(inline_latex, "0") == 0) ? 0 : 1;
     // The raw env values: the viewer interprets LIM_THINK_EXPAND itself
     // (0 = render think blocks collapsed from the start, expandable).
+    // The TTS voice (LIM_VOICE) is written verbatim, not as 0/1: the
+    // server reads it at /audio on with its own (non-normalizing) reader.
+    const char* voice = getenv("LIM_VOICE");
     mkdir(LIM_CONFIG_DIR.c_str(), 0775);
     string cfg_tmp = LIM_CONFIG_DIR + "/lim.viewer_config.tmp";
     string cfg = LIM_CONFIG_DIR + "/lim.viewer_config";
@@ -402,7 +405,8 @@ int main(int argc, char ** argv) {
       std::ofstream f(cfg_tmp);
       if (f) {
         f << "LIM_INLINE_LATEX=" << latex << "\n"
-          << "LIM_THINK_EXPAND=" << think_expand << "\n";
+          << "LIM_THINK_EXPAND=" << think_expand << "\n"
+          << "LIM_VOICE=" << (voice && *voice ? voice : "af_bella") << "\n";
       }
     }
     std::rename(cfg_tmp.c_str(), cfg.c_str());  // atomic: no torn read by the server

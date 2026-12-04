@@ -101,6 +101,7 @@ TokenGenerator::TokenGenerator(llama_context* ctx, const llama_vocab* vocab,
   think_end_(string::npos),
   think_depth_(1),
   think_scan_pos_(0),
+  think_reopen_from_(0),
   think_buffering_(!was_mid_thinking_block),
   t_count_(0),
   on_tool_start_(std::move(on_tool_start)),
@@ -709,6 +710,31 @@ TokenGenerator::Result TokenGenerator::generate() {
           think_depth_ = 1;
           think_scan_pos_ = think_start_ + g_model_tokens.think_start.length();
         }
+      } else if (think_end_ != string::npos) {
+        // A block closed earlier this generation: look for the NEXT
+        // opening tag, scanning forward from just past the closed block
+        // (the cursor keeps this O(total) like the first-block search).
+        // Without this the stale first pair keeps in_thinking_block_
+        // false forever and every later think block leaks into the
+        // answer stream -- displayed as text, and spoken with /audio on.
+        size_t p = generated_text_.find(g_model_tokens.think_start,
+                                        think_reopen_from_);
+        if (p != string::npos) {
+          think_stream_.flush();
+          think_start_ = p;
+          think_end_ = string::npos;
+          think_depth_ = 1;
+          think_scan_pos_ = p + g_model_tokens.think_start.length();
+        } else {
+          // No new opener yet: advance the cursor to the tail window
+          // (a partial opener split across a token boundary completes
+          // within 2x the marker length of the tail), so each
+          // iteration re-scans only a constant window.
+          size_t window = 2 * g_model_tokens.think_start.length();
+          if (generated_text_.length() > window)
+            think_reopen_from_ = std::max(think_reopen_from_,
+                                          generated_text_.length() - window);
+        }
       }
       if (think_start_ != string::npos && think_end_ == string::npos) {
         // Depth-match the closing tag that pairs with the OUTER opening tag:
@@ -746,6 +772,9 @@ TokenGenerator::Result TokenGenerator::generate() {
           think_depth_ += is_open ? 1 : -1;
           if (!is_open && think_depth_ <= 0) {
             think_end_ = p;   // outer closing tag found
+            // A later think block may open: its opener search resumes
+            // just past this closing tag.
+            think_reopen_from_ = p + g_model_tokens.think_end.length();
             break;
           }
           scan = p + 1;
@@ -965,12 +994,23 @@ TokenGenerator::Result TokenGenerator::generate() {
         print_pos_ = safe_len;
       }
 
-      if (!unprinted_text_.empty() && unprinted_text_.back() == '\n') {
-        console(unprinted_text_.c_str());
-        consoleFlush();
-        stream(unprinted_text_);
-        g_stdout_ended_with_newline = (unprinted_text_.back() == '\n');
-        unprinted_text_ = "";
+      // Flush on a line end, or as soon as the buffer holds a sentence
+      // boundary (".!?" + whitespace): the server's TTS pipeline releases
+      // text per sentence, and without this a turn fills the pipe buffer
+      // and arrives as one block at the final newline.  Nothing is delayed
+      // by more than one sentence (the tail flushes at the next boundary
+      // or the turn end).
+      if (!unprinted_text_.empty()) {
+        const char back = unprinted_text_.back();
+        if (back == '\n' ||
+            (isspace((unsigned char)back) && unprinted_text_.length() >= 2 &&
+             string(".!?").find(unprinted_text_[unprinted_text_.length() - 2]) != string::npos)) {
+          console(unprinted_text_.c_str());
+          consoleFlush();
+          stream(unprinted_text_);
+          g_stdout_ended_with_newline = (back == '\n');
+          unprinted_text_ = "";
+        }
       }
     } else if (in_thinking_block_) {
       size_t safe_len = generated_text_.length();

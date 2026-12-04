@@ -141,6 +141,7 @@ private:
   size_t think_end_;
   int think_depth_;        // open think tags in current block (1 = outer)
   size_t think_scan_pos_;  // incremental scan position for nested think-tag matching
+  size_t think_reopen_from_;  // cursor: next think opener search starts just past the last closed block
   bool think_buffering_;
   int t_count_;
   // Fired once per generation, after the token that completes FUNC_START has
