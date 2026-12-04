@@ -21,7 +21,7 @@ const char SEG_HTML       = '\x04';  // Any other raw HTML (tool results, user i
 const char SEG_SPEED      = '\x05';  // Speed/context diagnostic for status bar
 const char SEG_THINK      = '\x06';  // Think/reasoning block content
 const char SEG_TURN_END   = '\x07';  // Generation complete signal for viewer
-const char SEG_AUDIO      = '\x08';  // Audio output toggle (payload "on"/"off")
+const char SEG_AUDIO      = '\x08';  // Audio output toggle (payload "on"/"off"/"pause"/"resume")
 const char SEG_TURN_NOTIFY = '\x09'; // Turn-displayed request: the server
                                      // replies on lim.events once the turn's
                                      // last segment has reached the browser
@@ -309,22 +309,30 @@ void stream_audio(const string& state) {
   pipe_write(payload.c_str(), payload.length());
 }
 
-void wait_prompt_ready() {
-  if (!should_output_to_browser() || events_fd < 0) return;
+bool wait_prompt_ready() {
+  if (!should_output_to_browser() || events_fd < 0) return false;
+
+  char c;
+
+  // Drop a stale reply left by a cancelled wait: a Ctrl+C that ends the
+  // wait leaves the request in flight, the server replies to it later,
+  // and the byte would otherwise satisfy this wait's poll before this
+  // turn's reply can.  Drained BEFORE the request below is written, so
+  // this wait's own reply can never be among the dropped bytes (the
+  // server cannot have replied to a request not yet written).
+  while (read(events_fd, &c, 1) > 0) { }
 
   // The request rides the main FIFO behind the item that triggers it (the
-  // turn's last segment, or a /audio command), so when the server's
-  // in-order consumer dequeues it, that item has already been processed
-  // (the whole turn released to the browser, or the /audio [TTS] line
-  // printed); the server then writes one byte on lim.events, which wakes
-  // the poll below.
+  // turn's last segment), so when the server's in-order consumer dequeues
+  // it, that item has already been processed (the whole turn released to
+  // the browser); the server then writes one byte on lim.events, which
+  // wakes the poll below.
   const char notify = SEG_TURN_NOTIFY;
   pipe_write(&notify, 1);
 
   // Drop interrupts that arrived before the wait (their effects were
   // already handled upstream -- e.g. the generation-stop path -- or
   // reset by the next turn).
-  char c;
   while (read(g_interrupt_pipe[0], &c, 1) > 0) { }
 
   // One blocking poll, no timeout: the wait is woken only by a real
@@ -344,11 +352,22 @@ void wait_prompt_ready() {
   do {
     r = poll(pfds, nfds, -1);
   } while (r < 0 && errno == EINTR && !stop_generation && !g_quit_requested);
-  if (r < 0) return;
+  // True when the interrupt pipe woke us (Ctrl+C / SIGTERM during the
+  // wait): the server's reply, had it come, would have landed first in
+  // the same poll, so an interrupt wake means the wait was cancelled
+  // before the turn was fully released.
+  const bool interrupted =
+      (nfds == 2) && (pfds[1].revents & POLLIN);
+  if (r < 0) {
+    if (errno != EINTR) return false;  // real error: fail open to the prompt
+    // EINTR with a latched interrupt: the wait was cancelled by it.
+    return stop_generation != 0 || g_quit_requested != 0;
+  }
   if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
     ssize_t n = read(events_fd, &c, 1);
-    if (n <= 0) return;       // EOF (or error): the server is gone -- fail open
+    if (n <= 0) return interrupted;  // EOF (or error): the server is gone
   }
   // Interrupt pipe: drain so a stale byte cannot satisfy a later wait.
   while (read(g_interrupt_pipe[0], &c, 1) > 0) { }
+  return interrupted;
 }

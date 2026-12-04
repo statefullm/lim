@@ -70,9 +70,17 @@
             top: 10px;
             right: 10px;
             display: flex;
-            align-items: center;
+            align-items: flex-start;
             gap: 6px;
             z-index: 9999;
+        }
+        /* Export button + speaker icon (below it, shown while the speech
+           gate is on), stacked so the status pill's top edge stays put */
+        .controls-col {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 3px;
         }
         .status {
             padding: 5px 10px;
@@ -84,6 +92,9 @@
         }
         .connected { background-color: #28a745; color: black; font-weight: bold; }
         .disconnected { background-color: #dc3545; color: white; }
+        /* Speaker icon (below the export arrow, shown while the speech gate
+           is on) */
+        .audio-state { font-size: 0.85em; line-height: 1; }
 
         /* Export button */
         .export-btn {
@@ -211,9 +222,12 @@
 
     <div class="controls-bar">
         <div id="status" class="status disconnected">Disconnected</div>
-        <button class="export-btn" title="Export session as HTML">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#4ade69" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v13"/><polyline points="7 11 12 16 17 11"/><path d="M4 21h16"/></svg>
-        </button>
+        <div class="controls-col">
+            <button class="export-btn" title="Export session as HTML">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#4ade69" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v13"/><polyline points="7 11 12 16 17 11"/><path d="M4 21h16"/></svg>
+            </button>
+            <span id="audioState" class="audio-state" title="Audio output: on" style="display:none"></span>
+        </div>
     </div>
     <div id="output"></div>
 

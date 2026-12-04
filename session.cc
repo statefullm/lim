@@ -323,6 +323,16 @@ private:
   string cd_path_;
   bool restore_checkpoints_ = false;  // /load <path> --checkpoints
   bool audio_on_ = false;  // /audio <on|off>
+  // Temporary mute: an interrupted audio turn paused the server's
+  // speech (audio_on_ stays true; the unspoken remainder is held); the
+  // next generate_response reopens it before its text -- a /continue
+  // sends "resume" so the held remainder is spoken first, a fresh
+  // prompt sends "on" so it is released unspoken.
+  bool audio_suppressed_ = false;
+  // Set by /continue over a muted turn: the next generate_response
+  // sends the server "resume" (speak the held remainder) instead of
+  // "on" (release it unspoken).  Consumed by that generate_response.
+  bool audio_resume_ = false;
   // Track if the previous turn was a manual save, so /quit can skip redundant auto-save
   bool prev_was_save_ = false;
   // The startup session divider is deferred until the first prompt or /load
@@ -1541,6 +1551,21 @@ bool ChatSession::feed_user_message(const string& input) {
 
 // --- generate_response: invoke TokenGenerator and update state ---
 TokenGenerator::Result ChatSession::generate_response(bool is_correction_gen) {
+  // The interrupted turn's temporary mute (audio_suppressed_): reopen
+  // the server's gate before this turn's text.  A /continue (the
+  // audio_resume_ flag) sends "resume": the server speaks the held
+  // unspoken remainder, then this turn's text, so the speech picks up
+  // where it stopped.  A fresh prompt sends "on": the remainder is
+  // released unspoken (the display catches up) and the new turn is
+  // spoken.
+  if (audio_on_ && audio_suppressed_) {
+    audio_suppressed_ = false;
+    stream_audio(audio_resume_ ? "resume" : "on");
+    audio_resume_ = false;
+    log_entry("SYSTEM", "Audio output on");
+    diag("Audio output enabled", "\033[1;32m");
+  }
+
   // Reset terminal color to default before LLM text starts printing.
   // Readline draws the >>> prompt in cyan; without this reset, all LLM output
   // would appear in cyan.
@@ -1697,18 +1722,38 @@ TokenGenerator::Result ChatSession::generate_response(bool is_correction_gen) {
   // result streams as a non-thinking segment, which collapses the
   // block as SEG_TURN_END would; an ejection leaves it open until the
   // next user input, as in the tripwire case.)
+
   if (!gen_result_.ctx_limit_interrupt && !gen_result_.thinking_sim_abort &&
       !gen_result_.has_tool_call && !gen_result_.stuck_in_tool_call) {
+    // The temporary mute (audio_on_ stays true; the server KEEPS the
+    // unspoken remainder): the paragraph-boundary scan finds the "pause"
+    // while the speech is running and stops it at the boundary.  The
+    // next generate_response reopens the gate: a /continue resumes the
+    // speech (the held remainder is spoken first, then the new text); a
+    // fresh prompt releases the remainder unspoken and speaks the new
+    // turn.
+    auto temp_mute = [this] {
+      stream_audio("pause");
+      log_entry("SYSTEM", "Audio output off");
+      diag("Audio output disabled", "\033[1;32m");
+      audio_suppressed_ = true;
+    };
+    if (audio_on_ && gen_result_.was_interrupted) {
+      // Interrupted turn: mute the server's speech.
+      temp_mute();
+    }
     pipe_write(&SEG_TURN_END, 1);
-    // Defer the return to the user prompt until the browser has the whole
-    // turn -- but only while audio is on: with audio off the server
-    // releases every paragraph immediately, so the browser already has
-    // the turn and the prompt must not be gated on the event round-trip.
-    // An interrupted turn skips the wait: the user just pressed Ctrl+C
-    // and wants the prompt now (the remainder displays with the next
-    // turn, in order).
-    if (audio_on_ && !stop_generation) {
-      wait_prompt_ready();
+    if (audio_on_ && !gen_result_.was_interrupted) {
+      // Defer the return to the user prompt until the browser has the
+      // whole turn: with audio off the server releases every paragraph
+      // immediately, so the browser already has the turn and the prompt
+      // must not be gated on the event round-trip.
+      // The turn completed, but the speech may still be playing: a
+      // Ctrl+C that cancels the wait mutes the audio tail the same way
+      // (the prompt lands immediately either way).
+      if (wait_prompt_ready()) {
+        temp_mute();
+      }
     }
   }
 
@@ -2436,6 +2481,7 @@ void ChatSession::replay_browser_transcript() {
     pos = block_end;
   }
   stream_audio(audio_on_ ? "on" : "off");
+  audio_suppressed_ = false;  // the rebuild re-asserted the server state
 }
 
 void ChatSession::replay_assistant_content(const string& text) {
@@ -3643,13 +3689,9 @@ bool ChatSession::run() {
       }
 
       stream_audio(audio_on_ ? "on" : "off");
+      audio_suppressed_ = false;  // the explicit toggle re-synced the server
       log_entry("SYSTEM", string("Audio output ") + (audio_on_ ? "on" : "off"));
       diag("Audio output " + string(audio_on_ ? "enabled" : "disabled"), "\033[1;32m");
-      // Defer the prompt until the server has printed its [TTS] line: the
-      // request rides the FIFO behind the SEG_AUDIO command, so the server
-      // prints the line first and only then replies on lim.events -- the
-      // prompt lands after the line, not on its line (no stray return).
-      wait_prompt_ready();
       continue;
     }
     if (last_cmd_ == Command::REMIND) {
@@ -3831,6 +3873,12 @@ bool ChatSession::run() {
     }
 
     if (last_cmd_ == Command::CONTINUE) {
+      // Resuming a muted (interrupted) turn: the next generate_response
+      // sends the server "resume" so the held unspoken remainder is
+      // spoken before the new text (audio_on_ && audio_suppressed_ is
+      // only true right after such an interrupt; an explicit /audio or
+      // /load re-sync has already cleared the suppression).
+      if (audio_on_ && audio_suppressed_) audio_resume_ = true;
       if (state_.tool_interrupt_pending) {
         state_.prev_was_interrupted = false;
         diag("Resuming after tool interruption...", "\033[1;33m");

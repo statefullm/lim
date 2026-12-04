@@ -40,20 +40,25 @@ void stream(const std::string& raw_token);
 void stream_html(const std::string& html);
 void stream_speed(const std::string& speed_text);
 void stream_think(const std::string& text);
-void stream_audio(const std::string& state);  // state: "on" or "off"
+void stream_audio(const std::string& state);  // state: "on"/"off"/"pause"/"resume"
 
 // Defer the return to the user prompt until the server has caught up:
 // send the display-caught-up request (SEG_TURN_NOTIFY), which rides the
-// main FIFO behind the item that triggers it (the turn's last segment,
-// or a /audio command), and block (one poll, no timeout -- woken only
-// by the server's write on lim.events, by the SIGINT/SIGTERM interrupt
-// pipe, or by EOF) until the server confirms.  By the time the server
-// dequeues the request, that item has already been processed -- the
-// whole turn released to the browser, or the /audio [TTS] line printed
-// -- so the prompt lands after it, never on its line.  Ctrl+C/SIGTERM
-// cancel the wait; a dead server fails open to the prompt.  No-op with
-// browser output off.
-void wait_prompt_ready();
+// main FIFO behind the item that triggers it (the turn's last segment),
+// and block (one poll, no timeout -- woken only by the server's write on
+// lim.events, by the SIGINT/SIGTERM interrupt pipe, or by EOF) until the
+// server confirms.  By the time the server dequeues the request, that
+// item has already been processed -- the whole turn released to the
+// browser -- so the prompt lands after it, never on its line.  Called at
+// the end of a completed audio turn (with audio off the server releases
+// every paragraph immediately, so the wait would be pure latency).
+// Ctrl+C/SIGTERM cancel the wait; a dead server fails open to the prompt.
+// A stale reply left by a cancelled wait is dropped before the request is
+// written, so it can never satisfy this wait.  No-op with browser output
+// off.  Returns true when the wait ended on an interrupt (the caller
+// decides what, if anything, that cancels -- e.g. the audio tail of a
+// completed spoken turn).
+bool wait_prompt_ready();
 
 // --- Console Output Helpers ---
 // Track whether stdout ended with a newline, so callers can ensure clean line breaks.

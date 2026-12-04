@@ -3,6 +3,22 @@
         let speedInfo = '';
         let userScrolledAway = false;  // set when user scrolls up during generation
 
+        // Speaker icon below the export arrow (top-right controls): shown
+        // only while the server's speech gate is on (SEG_AUDIO_STATE "on";
+        // "off"/paused hide it).  A plain display toggle on its own
+        // element, so the status text never shifts.
+        let audioState = 'off';
+        const audioIcon = document.getElementById('audioState');
+        // Speaker glyph, built from the escape so this file stays ASCII.
+        audioIcon.textContent = '\u{1F50A}';
+        function applyAudioIcon() {
+            audioIcon.style.display = (audioState === 'on') ? '' : 'none';
+        }
+        function setStatus(text, cls) {
+            statusDiv.textContent = text;
+            statusDiv.className = 'status ' + cls;
+        }
+
         /* ------------------------------------------------------------------ */
         /*  Segment-based renderer                                            */
         /* ------------------------------------------------------------------ */
@@ -10,6 +26,8 @@
         /*    \x02 = LLM text   -> rendered through marked.parse()
         /*    \x03 = Tool label -> inserted as raw HTML
         /*    \x04 = Other HTML -> inserted as raw HTML (results, user input, etc.)
+        /*    \x13 = audio state (payload "on"/"off") -> speaker icon in the
+        /*         status bar, shown while the speech gate is on
         /*
         /*  Each segment renders independently. Markdown code fences in one
         /*  LLM segment can never swallow a tool-label div from another segment.
@@ -21,6 +39,10 @@
         const SEG_SPEED      = '\x05';
         const SEG_THINK      = '\x06';
         const SEG_TURN_END   = '\x07';
+        // Speaker-icon state (payload "on"/"off", the icon shows while the
+        // speech gate is on).  Server -> browser only; a control byte LLM
+        // text effectively never contains (a newline could, so \x0a is out).
+        const SEG_AUDIO_STATE = '\x13';
 
         /* Browser escape contract characters (mirrors tokens.h) */
         const HTML_SENTINEL_CHAR = '%';   // Sentinel char: used in lt, gt, mth_N
@@ -2193,16 +2215,14 @@
             if (!LIM_WS_TOKEN) {
                 // Loaded without the #token= fragment: the server rejects the
                 // /ws upgrade.  Point at the URL lim prints.
-                statusDiv.textContent = 'No connection token: load the URL lim printed (or lim.viewer_url in the LIM config dir)';
-                statusDiv.className = 'status disconnected';
+                setStatus('No connection token: load the URL lim printed (or lim.viewer_url in the LIM config dir)', 'disconnected');
                 return;
             }
             let ws = new WebSocket(proto + '//' + pageHost + '/ws?token=' + encodeURIComponent(LIM_WS_TOKEN));
             wsConn = ws;
 
             ws.onopen = () => {
-                statusDiv.textContent = speedInfo || 'Ready';
-                statusDiv.className = 'status connected';
+                setStatus(speedInfo || 'Ready', 'connected');
             };
 
             ws.onmessage = (event) => {
@@ -2239,7 +2259,7 @@
 
                 for (let i = 0; i < data.length; i++) {
                     const ch = data[i];
-                    if (ch === SEG_LLM_TEXT || ch === SEG_TOOL_LABEL || ch === SEG_HTML || ch === SEG_SPEED || ch === SEG_THINK || ch === SEG_TURN_END) {
+                    if (ch === SEG_LLM_TEXT || ch === SEG_TOOL_LABEL || ch === SEG_HTML || ch === SEG_SPEED || ch === SEG_THINK || ch === SEG_TURN_END || ch === SEG_AUDIO_STATE) {
                         // Append any text between the last prefix and this one to the
                         // segment that was opened by the last prefix.  When multiple
                         // prefixes arrive in a single WebSocket frame (e.g., three
@@ -2255,6 +2275,13 @@
                         // work normally).
                         if (ch === SEG_TURN_END) {
                             turnEnded = true;
+                        } else if (ch === SEG_AUDIO_STATE) {
+                            // "on"/"off" payload, consumed inline: a control
+                            // signal (the speaker icon), never a segment.
+                            audioState = (data.startsWith('on', i + 1)) ? 'on' : 'off';
+                            i += (audioState === 'on') ? 2 : 3;
+                            pendingType = null;
+                            applyAudioIcon();
                         } else {
                             pendingType = ch;
                         }
@@ -2276,8 +2303,7 @@
                 for (const seg of segments) {
                     if (seg.type === SEG_SPEED && seg.content.length > 0) {
                         speedInfo = seg.content;
-                        statusDiv.textContent = speedInfo;
-                        statusDiv.className = 'status connected';
+                        setStatus(speedInfo, 'connected');
                     }
                 }
                 segments = segments.filter(seg => seg.type !== SEG_SPEED);
@@ -2309,8 +2335,10 @@
             };
 
             ws.onclose = () => {
-                statusDiv.textContent = 'Disconnected';
-                statusDiv.className = 'status disconnected';
+                setStatus('Disconnected', 'disconnected');
+                // Server state is unknown while the socket is down; the
+                // reconnect replay restores the icon if audio is on.
+                audioIcon.style.display = 'none';
             };
         }
 
