@@ -67,7 +67,7 @@ extern void write_tps_header();
 // HOME is declared as extern std::string HOME in network.h
 
 // --- Command table: single source of truth for dispatch, alias blocking, and help ---
-enum class Cmd : int { NONE, QUIT, CLEAR, RESET, REINCARNATE, REMIND, CONTINUE, SAVE, RESTORE, DELETE, HELP, UNDO, CD, AUDIO };
+enum class Cmd : int { NONE, QUIT, CLEAR, RESET, REINCARNATE, REMIND, CONTINUE, SAVE, RESTORE, DELETE, HELP, UNDO, CD, AUDIO, INPUT };
 
 enum class ArgType { NONE, PATH, ONOFF };
 
@@ -130,6 +130,7 @@ static const struct CmdInfo {
   { "save",         Cmd::SAVE,        ArgType::PATH,   "Save session state to <path>.save (default: log/<N>.save)" },
   { "load",         Cmd::RESTORE,     ArgType::PATH,   "Load session from <path>.save (at startup or after /clear); --checkpoints skips the fast cache" },
   { "delete",       Cmd::DELETE,      ArgType::PATH,   "Delete <path>.save and its fast cache" },
+  { "input",        Cmd::INPUT,       ArgType::PATH,   "Feed lines of <file> as prompts (and /commands) one per turn; EOF or Ctrl+C returns to the prompt" },
   { "help",         Cmd::HELP,        ArgType::NONE,   "Show this help message" },
   { "audio",        Cmd::AUDIO,       ArgType::ONOFF,  "Toggle spoken audio output in the browser server (on/off)" },
 };
@@ -1112,6 +1113,18 @@ private:
 
   map<string, string> aliases_;
   bool stdin_was_tty_ = false;  // stdin was a tty at session start (see constructor)
+  // /input script feeding: when input_active_ is set, get_user_input() reads
+  // each non-empty line of input_file_ (opened by /input <file>, path relative
+  // to cwd) and returns it as the user input, so the main loop dispatches it
+  // normally -- plain lines are fed as prompts and lines starting with '/' run
+  // as commands (/save, /load, /clear, ...).  The batch ends, returning to the
+  // normal prompt, on EOF or when input_batch_stop_ is latched by a Ctrl+C
+  // interrupt (set in feed_new_user_turn / after generate_response, because
+  // stop_generation is reset at the top of every loop iteration).
+  bool input_active_ = false;
+  std::ifstream input_file_;
+  string input_path_;
+  bool input_batch_stop_ = false;
   int g_auto_continue_depth_;
 
   // Stack index of the restore-point R/S checkpoint saved by the fast
@@ -1143,6 +1156,34 @@ string ChatSession::get_user_input() {
     sigaddset(&main_thread_only, SIGUSR1);
     sigaddset(&main_thread_only, SIGTERM);
     pthread_sigmask(SIG_UNBLOCK, &main_thread_only, nullptr);
+  }
+
+  // /input script feeding: while a batch is active and the previous turn has
+  // fully finished (not auto-continuing a tool chain), return the next
+  // non-empty line of the script file as the user input.  The main loop then
+  // dispatches it normally, so plain lines are prompts and lines starting
+  // with '/' run as commands (/save, /load, /clear, ...).  On a Ctrl+C
+  // interrupt (input_batch_stop_) or EOF the batch ends and we fall through
+  // to the normal prompt below -- the session is NOT quit.
+  if (input_active_ && !state_.auto_continue) {
+    if (input_batch_stop_) {
+      input_batch_stop_ = false;
+      input_active_ = false;
+      input_file_.close();
+      diag("Input stopped; returning to the prompt.", "\033[35m");
+    } else {
+      string line;
+      while (getline(input_file_, line)) {
+        line = trim_chars(line, " \t\r\n");
+        if (line.empty()) continue;  // skip blank lines
+        return line;
+      }
+      // EOF
+      input_active_ = false;
+      input_file_.close();
+      diag("Input complete (" + input_path_ + "); returning to the prompt.", "\033[35m");
+    }
+    // Fall through to the normal prompt below.
   }
 
   // If stdin was a pipe from session start, read lines directly.
@@ -1400,6 +1441,7 @@ ChatSession::Command ChatSession::handle_command(const string& input) {
       restore_path_.clear();
       delete_path_.clear();
       cd_path_.clear();
+      input_path_.clear();
       restore_checkpoints_ = false;
       if (c->cmd == Cmd::SAVE)    save_prefix_   = arg;
       if (c->cmd == Cmd::RESTORE) {
@@ -1410,6 +1452,7 @@ ChatSession::Command ChatSession::handle_command(const string& input) {
       if (c->cmd == Cmd::DELETE)  delete_path_   = arg;
       if (c->cmd == Cmd::QUIT)    save_prefix_   = arg;
       if (c->cmd == Cmd::CD)      cd_path_       = arg;
+      if (c->cmd == Cmd::INPUT)   input_path_    = arg;
       return static_cast<Command>(c->cmd);
 
     case ArgType::NONE:
@@ -1467,6 +1510,7 @@ bool ChatSession::feed_new_user_turn(const string& input) {
   if (!feed_tokens_impl(tokens)) {
     if (stop_generation) {
       diag("Input Evaluation Interrupted", "\033[31m");
+      if (input_active_) input_batch_stop_ = true;  // Ctrl+C during a /input feed stops the batch
       stop_generation = 0;
     }
     return false;
@@ -3249,6 +3293,24 @@ bool ChatSession::run() {
       continue;
     }
 
+    if (last_cmd_ == Command::INPUT) {
+      if (input_path_.empty()) {
+        diag("/input requires a file argument. Usage: /input <file> (path relative to cwd)", "\033[31m");
+        continue;
+      }
+      input_file_.close();  // also releases a previously active batch's file
+      input_file_.open(input_path_);
+      if (!input_file_.is_open()) {
+        diag("Input failed: cannot open " + input_path_ + " (relative to cwd)", "\033[31m");
+        continue;
+      }
+      input_active_ = true;
+      input_batch_stop_ = false;
+      diag("Reading prompts from " + input_path_ + " (Ctrl+C stops; EOF returns to the prompt)", "\033[35m");
+      log_entry("SYSTEM", "Input from " + input_path_);
+      continue;
+    }
+
     if (last_cmd_ == Command::UNDO) {
       // Nothing to undo.
       if (state_.prompt_checkpoints.empty()) {
@@ -4100,6 +4162,12 @@ bool ChatSession::run() {
 
     // 7. Generate response
     auto gen_result = generate_response();
+
+    // A Ctrl+C that interrupts the generation of an active /input batch latches
+    // the stop flag: get_user_input() ends the batch and returns to the normal
+    // prompt on the next iteration (stop_generation itself is reset at the top
+    // of the loop, so it cannot be checked there).
+    if (input_active_ && gen_result.was_interrupted) input_batch_stop_ = true;
 
     // 7b. Thinking-simulation tripwire: the generation aborted because the
     // model emitted a nested think opener inside its still-open thinking

@@ -500,6 +500,7 @@ The prompt uses GNU readline in callback mode with `select()` polling instead of
 | `/reset` | Reset terminal, web search, and the browser server (if stopped). Useful for recovering from a corrupted terminal or disabled web search after an interrupt or connection failure. |
 | `/reincarnate` | Ask the LLM to compose a new prompt in `$LIM_CONFIG_DIR/userprompt`, then clear and restart with it. |
 | `/remind` | Re-send the system prompt to re-anchor the LLM. |
+| `/input <file>` | Feed the lines of <file> (path relative to cwd) as input, one per turn: plain lines become prompts and lines starting with `/` run as commands (`/save`, `/load`, `/clear`, ...), so a script can dispatch several phases in sequence. Blank lines are skipped. It can be started part-way through a session; when the file is exhausted (EOF) or Ctrl+C is pressed, control returns to the normal `>>>` prompt (the session is not quit). A Ctrl+C during a line's generation leaves that turn interrupted, so `/continue` can still resume it. |
 | `/save` | Save the full session state to `$LIM_LOG_DIR/<N>.save`, overwriting any previous save for this session. |
 | `/save <path>` | Save the full session state to `<path>.save`. The path can be relative or absolute. If it already ends in `.save`, no extra extension is added. Use this to create named restore points at meaningful moments in your session. |
 | `/quit` or `/exit` | Auto-save the current state to `$LIM_LOG_DIR/<N>.save`, then exit the session. |
