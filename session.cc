@@ -1562,8 +1562,10 @@ TokenGenerator::Result ChatSession::generate_response(bool is_correction_gen) {
     audio_suppressed_ = false;
     stream_audio(audio_resume_ ? "resume" : "on");
     audio_resume_ = false;
+    // No console message: this is the automatic re-open after an
+    // interrupted turn, not an /audio command (the log entry stays for
+    // the record).
     log_entry("SYSTEM", "Audio output on");
-    diag("Audio output enabled", "\033[1;32m");
   }
 
   // Reset terminal color to default before LLM text starts printing.
@@ -1734,8 +1736,9 @@ TokenGenerator::Result ChatSession::generate_response(bool is_correction_gen) {
     // turn.
     auto temp_mute = [this] {
       stream_audio("pause");
+      // No console message: this is the automatic interrupt mute, not an
+      // /audio command (the log entry stays for the record).
       log_entry("SYSTEM", "Audio output off");
-      diag("Audio output disabled", "\033[1;32m");
       audio_suppressed_ = true;
     };
     if (audio_on_ && gen_result_.was_interrupted) {

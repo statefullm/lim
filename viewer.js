@@ -3,10 +3,12 @@
         let speedInfo = '';
         let userScrolledAway = false;  // set when user scrolls up during generation
 
-        // Speaker icon below the export arrow (top-right controls): shown
-        // only while the server's speech gate is on (SEG_AUDIO_STATE "on";
-        // "off"/paused hide it).  A plain display toggle on its own
-        // element, so the status text never shifts.
+        // Speaker icon below the export arrow (top-right controls):
+        // mirrors the server's speech state (SEG_AUDIO_STATE on/off),
+        // including the connect replay.  A plain display toggle on its
+        // own element, so the status text never shifts.  Whether the
+        // speech is audible (the autoplay-locked AudioContext) is a
+        // separate concern, reported by the status bar.
         let audioState = 'off';
         const audioIcon = document.getElementById('audioState');
         // Speaker glyph, built from the escape so this file stays ASCII.
@@ -20,14 +22,291 @@
         }
 
         /* ------------------------------------------------------------------ */
+        /*  Spoken audio: server-side TTS, client-side playback and pacing   */
+        /*                                                                    */
+        /*  The server synthesizes each paragraph (Kokoro, on the server --  */
+        /*  the slow part) and streams it as a pair: a binary PCM frame      */
+        /*  (byte 0x01, uint32-LE rate, int16-LE mono) followed by a         */
+        /*  SEG_AUDIO_PARA segment with the paragraph text.  This viewer     */
+        /*  enqueues the pairs and plays them with Web Audio, sample-        */
+        /*  accurately scheduled; each paragraph's text reaches the page     */
+        /*  just before its own audio starts, AUDIO_MIN_GAP between          */
+        /*  paragraphs.  The browser owns the playback clock, so display and */
+        /*  audio cannot drift.  Fail open: while the gate is off, the       */
+        /*  AudioContext is not running (a browser autoplay policy -- some   */
+        /*  hosts start it running, a suspended one needs a one-time click), */
+        /*  or there is no Web Audio at all, the queued text is released     */
+        /*  without audio -- exactly as a closed server gate would be; a     */
+        /*  device problem never wedges the display.                         */
+        /*                                                                    */
+        /*  The one uplink (the old render-chunk uplink stays gone): "D<n>"  */
+        /*  -- the n-th turn's last paragraph has reached this page (n =     */
+        /*  the SEG_TURN_ENDs seen; the server counts the same way).  The    */
+        /*  server's reply byte on lim.events is what defers lim's >>>       */
+        /*  prompt, so the terminal and the page never fall out of step.     */
+        /* ------------------------------------------------------------------ */
+        const AUDIO_MIN_GAP = 0.5;  // seconds between paragraphs
+        let audioCtx = null;        // AudioContext (lazy).  Its live state
+                                    // is the unlock: some hosts (embedded
+                                    // editors) start it running, the rest
+                                    // start it suspended until a gesture
+                                    // resumes it.
+        let audioQueue = [];        // {text, buffer, shown, replay}: text is
+                                    // the escaped SEG_LLM_TEXT payload, shown
+                                    // at the paragraph's audio start
+        let audioPlaying = null;    // the in-flight AudioBufferSourceNode
+        let audioCurrent = null;    // the in-flight paragraph (not in queue)
+        let audioCurrentTimer = null;
+        let audioNextStart = 0;     // ctx time: when the previous audio ends
+        let audioPaused = false;    // the interrupted-turn hold (SEG_AUDIO pause)
+        let audioTurnEnded = false; // a turn ended with a non-empty queue:
+                                    // send "D<n>" when the last paragraph shows
+        let audioTurnCount = 0;     // SEG_TURN_ENDs seen (the n in "D<n>")
+        let pendingAudioPcm = null; // the binary frame awaiting its SEG_AUDIO_PARA
+        let audioHintShown = false; // the one-time "click to enable" status hint
+        let audioStateSynced = false; // the first SEG_AUDIO_STATE of this
+                                      // connection was seen (its count
+                                      // re-syncs audioTurnCount)
+
+        function audioGateOn() {
+            return (audioState === 'on') &&
+                   audioCtx !== null && audioCtx.state === 'running';
+        }
+
+        function ensureAudioCtx() {
+            if (!audioCtx) {
+                try {
+                    const AC = window.AudioContext || window.webkitAudioContext;
+                    if (AC) audioCtx = new AC();
+                } catch (e) { audioCtx = null; }
+            }
+            return audioCtx;
+        }
+
+        // Browser autoplay policy: an AudioContext may start suspended
+        // until a user gesture resumes it (some hosts start it running
+        // already -- the gate reads the live state, so those play without
+        // a gesture).  The user's gestures happen in the terminal, so any
+        // click on the page unlocks a suspended context.  Until it is
+        // running the queue fails open to text.
+        document.addEventListener('pointerdown', function () {
+            const ctx = ensureAudioCtx();
+            if (ctx && ctx.state !== 'running') {
+                ctx.resume().then(function () {
+                    if (audioState === 'on') setStatus(speedInfo || 'Ready', 'connected');
+                    pumpAudio();
+                }).catch(function () { });
+            }
+        }, true);
+
+        // True while a segment is still streaming: in raw mode (its
+        // committed base renders incrementally as the tail grows), or
+        // not rendered at all (a wrapper-less retry).  A committed
+        // segment (its turn's end sweep removed raw mode) renders as a
+        // whole: extending it would full-re-render the entire segment
+        // on every append (O(n^2) over the transcript).
+        function segmentOpen(seg) {
+            return !seg.wrapper || seg.wrapper.hasAttribute('data-raw');
+        }
+
+        // The display pipeline for one paced paragraph: append to the
+        // segment stream and render (the tail onmessage runs for an
+        // LLM-text segment).  Called at the paragraph's playback start
+        // -- or immediately, on a fail-open.  A paragraph extends the
+        // open (raw) LLM segment of its turn; when the last segment is
+        // already committed (the previous turn's end sweep removed its
+        // raw mode), the paragraph opens a fresh segment instead (see
+        // segmentOpen).
+        function displayParagraph(text) {
+            const last = segments.length > 0 ? segments[segments.length - 1] : null;
+            if (last && last.type === SEG_LLM_TEXT && segmentOpen(last)) {
+                last.tail += text;
+            } else {
+                segments.push({ type: SEG_LLM_TEXT, base: '', tail: text });
+            }
+            const margin = 120;
+            const wasAtBottom = (window.innerHeight + window.scrollY) >= (document.body.offsetHeight - margin);
+            render(wasAtBottom);
+        }
+
+        // The uplink: the n-th turn's last paragraph has reached the page.
+        function sendTurnDisplayed() {
+            audioTurnEnded = false;
+            if (wsConn && wsConn.readyState === 1) {
+                wsConn.send('D' + audioTurnCount);
+            }
+        }
+
+        function scheduleAudioItem(item) {
+            const ctx = audioCtx;
+            const gap = (audioNextStart > 0) ? AUDIO_MIN_GAP : 0;
+            const start = Math.max(ctx.currentTime + 0.05, audioNextStart + gap);
+            audioNextStart = start + item.buffer.duration;
+            audioCurrent = item;
+            // Show the text when the audio starts (a little early, so the
+            // paragraph is on the page by the time the voice reaches it).
+            const delayMs = Math.max(0, (start - ctx.currentTime) * 1000 - 50);
+            audioCurrentTimer = setTimeout(function () {
+                audioCurrentTimer = null;
+                if (!item.replay) {
+                    displayParagraph(item.text);
+                    // The turn may have ended while this paragraph was
+                    // queued: its turn-end sweep already ran, and a final
+                    // paragraph without a trailing blank line stays
+                    // uncommitted in raw mode (its trailing newline could
+                    // still grow into a break) -- invisible until the next
+                    // sweep.  The turn is closed, so commit it now.
+                    if (audioTurnEnded) {
+                        const seg = segments[segments.length - 1];
+                        if (seg && seg.wrapper && seg.wrapper.hasAttribute('data-raw')) {
+                            renderRawTail(seg.wrapper, segments.length - 1);
+                        }
+                    }
+                }
+                item.shown = true;
+                if (audioGateOn()) {
+                    const src = ctx.createBufferSource();
+                    src.buffer = item.buffer;
+                    src.connect(ctx.destination);
+                    src.onended = function () {
+                        audioPlaying = null;
+                        audioCurrent = null;
+                        pumpAudio();
+                    };
+                    src.start(start);
+                    audioPlaying = src;
+                }
+                // The last paragraph has reached the page (its audio may
+                // still be playing): the whole turn has.
+                if (audioTurnEnded && audioQueue.length === 0) sendTurnDisplayed();
+            }, delayMs);
+        }
+
+        function pumpAudio() {
+            if (audioPaused || audioPlaying) return;
+            while (audioQueue.length > 0) {
+                const item = audioQueue[0];
+                if (item.buffer && audioGateOn()) {
+                    audioQueue.shift();
+                    scheduleAudioItem(item);
+                    return;  // the source's onended drives the next pump
+                }
+                // No audio for this paragraph (nothing synthesized) or the
+                // gate is off/locked: fail open -- display it now, no
+                // pacing (an already-shown item -- a replay held by a
+                // pause -- is never displayed twice).
+                audioQueue.shift();
+                if (!item.shown) {
+                    displayParagraph(item.text);
+                    item.shown = true;
+                }
+                if (audioTurnEnded && audioQueue.length === 0) sendTurnDisplayed();
+            }
+            // Turn ended, queue drained, no in-flight paragraph: every
+            // paragraph's text has reached the page (the last one's audio
+            // may still be playing -- the prompt follows the display, not
+            // the playback, as with a closed gate).
+            if (audioTurnEnded && !audioCurrent) sendTurnDisplayed();
+        }
+
+        // The interrupted-turn hold (SEG_AUDIO pause): stop and KEEP the
+        // queue -- a resume re-speaks the in-flight paragraph from its
+        // start (its display is kept), then the rest, then whatever the
+        // server sends next.  The interrupted turn is never display-waited
+        // (lim sends no turn-displayed request for it), so the pending
+        // uplink is dropped.
+        function audioPause() {
+            audioPaused = true;
+            audioTurnEnded = false;
+            if (audioCurrentTimer) { clearTimeout(audioCurrentTimer); audioCurrentTimer = null; }
+            if (audioPlaying) {
+                audioPlaying.onended = null;
+                try { audioPlaying.stop(); } catch (e) { }
+                audioPlaying = null;
+            }
+            if (audioCurrent) {
+                audioCurrent.replay = true;
+                audioQueue.unshift(audioCurrent);
+                audioCurrent = null;
+            }
+            audioNextStart = 0;
+        }
+
+        function audioResume() {
+            // Unpause; the held queue pumps with the gate -- the state
+            // broadcast that reopens the gate may arrive after this
+            // command, and it pumps on its own (a pump with the gate
+            // closed would release the held queue as text, losing its
+            // audio).
+            audioPaused = false;
+            if (audioGateOn()) pumpAudio();
+        }
+
+        // A preemption or /audio off: release the queued audio as plain
+        // text (no audio), in order -- the not-yet-displayed in-flight
+        // paragraph first, then the queue.  The text must never be
+        // withheld (fail open).
+        function audioFlush() {
+            audioPaused = false;
+            audioTurnEnded = false;
+            if (audioCurrentTimer) { clearTimeout(audioCurrentTimer); audioCurrentTimer = null; }
+            if (audioPlaying) {
+                audioPlaying.onended = null;
+                try { audioPlaying.stop(); } catch (e) { }
+                audioPlaying = null;
+            }
+            if (audioCurrent && !audioCurrent.shown) displayParagraph(audioCurrent.text);
+            audioCurrent = null;
+            for (const item of audioQueue.splice(0)) {
+                if (!item.shown) displayParagraph(item.text);
+            }
+            audioNextStart = 0;
+        }
+
+        function queueAudioPara(text) {
+            audioQueue.push({ text: text, buffer: pendingAudioPcm, shown: false, replay: false });
+            pendingAudioPcm = null;
+            pumpAudio();
+        }
+
+        function onBrowserAudioControl(cmd) {
+            if (cmd === 'pause') audioPause();
+            else if (cmd === 'resume') audioResume();
+            else if (cmd === 'off' || cmd === 'flush') audioFlush();
+            // 'on': nothing to do -- the SEG_AUDIO_STATE replay drives the
+            // icon, and queued pairs (if any) are already pumping.
+        }
+
+        function onBrowserTurnEnd() {
+            audioTurnCount += 1;
+            // The turn-displayed uplink: the server defers lim's >>> prompt
+            // on it while the speech gate is on (a closed gate releases
+            // every paragraph immediately -- nothing to report).
+            if (audioState !== 'on') return;
+            if (audioQueue.length === 0 && !audioCurrent) {
+                sendTurnDisplayed();  // already displayed (or an empty turn)
+            } else {
+                audioTurnEnded = true;  // pumpAudio fires it at the last paragraph
+            }
+        }
+
+        /* ------------------------------------------------------------------ */
         /*  Segment-based renderer                                            */
         /* ------------------------------------------------------------------ */
         /*  Content arrives tagged with control-character prefixes:
         /*    \x02 = LLM text   -> rendered through marked.parse()
         /*    \x03 = Tool label -> inserted as raw HTML
         /*    \x04 = Other HTML -> inserted as raw HTML (results, user input, etc.)
+        /*    \x08 = audio command (payload on/off/pause/resume/flush) -> the
+        /*         playback queue (the server's speech gate, mirrored)
         /*    \x13 = audio state (payload "on"/"off") -> speaker icon in the
-        /*         status bar, shown while the speech gate is on
+        /*         status bar, shown while the speech is audible
+        /*    \x14 = spoken paragraph -> the playback queue (its text, paired
+        /*         with the preceding binary PCM frame; displayed in step
+        /*         with its own playback)
+        /*    BINARY frame = PCM audio (byte 0x01, uint32-LE rate, a reserved
+        /*         zero byte -- even payload offset -- int16-LE mono) -- the
+        /*         Web Audio engine's input
         /*
         /*  Each segment renders independently. Markdown code fences in one
         /*  LLM segment can never swallow a tool-label div from another segment.
@@ -39,10 +318,22 @@
         const SEG_SPEED      = '\x05';
         const SEG_THINK      = '\x06';
         const SEG_TURN_END   = '\x07';
-        // Speaker-icon state (payload "on"/"off", the icon shows while the
-        // speech gate is on).  Server -> browser only; a control byte LLM
-        // text effectively never contains (a newline could, so \x0a is out).
+        // Speech queue command (payload on/off/pause/resume/flush, consumed
+        // inline).  The server also sends lim's on/off/pause/resume through
+        // this byte, mirrored to the playback queue (see onBrowserAudioControl).
+        const SEG_AUDIO      = '\x08';
+        // Speaker-icon state (payload "on <n>"/"off <n>", the icon shows
+        // while the server's gate is on; n re-syncs the uplink counter on
+        // the connect replay).  Server -> browser only; a control byte
+        // LLM text effectively never contains (a newline could, so \x0a
+        // is out).
         const SEG_AUDIO_STATE = '\x13';
+        // A spoken paragraph (payload: the paragraph text, this segment's
+        // stream encoding).  Pairs with the binary PCM frame that precedes
+        // it on the wire (absent: the paragraph is displayed without audio).
+        // It enters the playback queue, not the segment stream directly --
+        // displayParagraph() feeds it in at its playback start.
+        const SEG_AUDIO_PARA  = '\x14';
 
         /* Browser escape contract characters (mirrors tokens.h) */
         const HTML_SENTINEL_CHAR = '%';   // Sentinel char: used in lt, gt, mth_N
@@ -1623,16 +1914,20 @@
         // adjacent only after the speed segment sitting between them was
         // filtered out on a previous frame.  Speed is filtered AFTER this pass, so a
         // speed-blocked pair merges on the next frame -- even if that frame
-        // carries only a speed payload.  The merged segment keeps the first
-        // segment's base (the rendered prefix is unchanged) and takes the
-        // second segment whole into its tail, so the full text order stays
-        // base + tail1 + base2 + tail2.
+        // carries only a speed payload.  The merge requires the survivor to
+        // still be open (segmentOpen): merging into a committed segment
+        // would full-re-render it (the paced paragraphs deliberately stay
+        // separate from the previous turn's committed segment).  The merged
+        // segment keeps the first segment's base (the rendered prefix is
+        // unchanged) and takes the second segment whole into its tail, so
+        // the full text order stays base + tail1 + base2 + tail2.
         function coalesceSegments() {
             let i = 1;
             while (i < segments.length) {
                 if (segments[i].type !== SEG_SPEED &&
                     segments[i].type === segments[i - 1].type &&
-                    segments[i].base.length + segments[i].tail.length > 0) {
+                    segments[i].base.length + segments[i].tail.length > 0 &&
+                    segmentOpen(segments[i - 1])) {
                     segments[i - 1].tail +=
                         segments[i].base + segments[i].tail;
                     // The merged segment's wrapper (already showing the
@@ -2220,6 +2515,9 @@
             }
             let ws = new WebSocket(proto + '//' + pageHost + '/ws?token=' + encodeURIComponent(LIM_WS_TOKEN));
             wsConn = ws;
+            // PCM frames arrive as ArrayBuffers (the default would be Blob,
+            // which needs an async decode the onmessage handler avoids).
+            ws.binaryType = 'arraybuffer';
 
             ws.onopen = () => {
                 setStatus(speedInfo || 'Ready', 'connected');
@@ -2229,15 +2527,39 @@
                 try {
                 let data = event.data;
 
+                // A PCM frame (binary): byte 0x01 (PCM v1), a uint32-LE
+                // sample rate, a reserved zero byte (keeps the payload on an
+                // even offset -- an Int16Array view), int16-LE mono samples.
+                // It pairs with the SEG_AUDIO_PARA segment that follows it on
+                // the wire (WebSocket order is the pairing's contract).
+                if (typeof data !== 'string') {
+                    if (data.byteLength >= 6 && new Uint8Array(data, 0, 1)[0] === 1) {
+                        const sr = new DataView(data).getUint32(1, true);
+                        const pcm = new Int16Array(data, 6, Math.floor((data.byteLength - 6) / 2));
+                        const ctx = ensureAudioCtx();
+                        let buffer = null;
+                        if (ctx) {
+                            buffer = ctx.createBuffer(1, pcm.length, sr);
+                            const ch = buffer.getChannelData(0);
+                            for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+                        }
+                        pendingAudioPcm = buffer;
+                    }
+                    return;
+                }
+
                 // Reload command (SOH control char 0x01): wipes the transcript
                 // (segments + DOM) but does NOT discard the rest of the frame
                 // (the replay that follows the reload on /load).  Strip the
                 // marker and continue parsing.  Fired only by the replay path;
-                // /clear never reloads the browser.
+                // /clear never reloads the browser.  The old session's audio
+                // queue is dropped with the transcript (the audioTurnCount
+                // survives: the server counts SEG_TURN_ENDs, not reloads).
                 if (data.includes('\x01')) {
                     segments = [];
                     outputDiv.innerHTML = '';
                     userScrolledAway = false;
+                    audioFlush();
                     data = data.replace(/\x01/g, '');
                     if (data.length === 0) return;
                 }
@@ -2259,14 +2581,18 @@
 
                 for (let i = 0; i < data.length; i++) {
                     const ch = data[i];
-                    if (ch === SEG_LLM_TEXT || ch === SEG_TOOL_LABEL || ch === SEG_HTML || ch === SEG_SPEED || ch === SEG_THINK || ch === SEG_TURN_END || ch === SEG_AUDIO_STATE) {
+                    if (ch === SEG_LLM_TEXT || ch === SEG_TOOL_LABEL || ch === SEG_HTML || ch === SEG_SPEED || ch === SEG_THINK || ch === SEG_TURN_END || ch === SEG_AUDIO || ch === SEG_AUDIO_STATE || ch === SEG_AUDIO_PARA) {
                         // Append any text between the last prefix and this one to the
                         // segment that was opened by the last prefix.  When multiple
                         // prefixes arrive in a single WebSocket frame (e.g., three
                         // stream_html() calls read together), the content of each
                         // segment sits between its own prefix and the next prefix.
+                        // A SEG_AUDIO_PARA run goes to the playback queue instead
+                        // (displayed in step with its own audio, not now).
                         if (i > lastIdx) {
-                            attachPayload(pendingType, escapeMth(data.substring(lastIdx, i)));
+                            const chunk = escapeMth(data.substring(lastIdx, i));
+                            if (pendingType === SEG_AUDIO_PARA) queueAudioPara(chunk);
+                            else attachPayload(pendingType, chunk);
                             pendingType = null;
                         }
                         // Remember this prefix; create the segment lazily when content arrives.
@@ -2275,13 +2601,57 @@
                         // work normally).
                         if (ch === SEG_TURN_END) {
                             turnEnded = true;
-                        } else if (ch === SEG_AUDIO_STATE) {
-                            // "on"/"off" payload, consumed inline: a control
-                            // signal (the speaker icon), never a segment.
-                            audioState = (data.startsWith('on', i + 1)) ? 'on' : 'off';
-                            i += (audioState === 'on') ? 2 : 3;
+                            onBrowserTurnEnd();
+                        } else if (ch === SEG_AUDIO) {
+                            // A speech queue command (payload on/off/pause/
+                            // resume/flush), consumed inline: a control
+                            // signal, never a segment.
+                            const m = /^[a-z]+/.exec(data.substring(i + 1));
+                            if (m) onBrowserAudioControl(m[0]);
+                            i += (m ? m[0].length : 0);
                             pendingType = null;
+                        } else if (ch === SEG_AUDIO_STATE) {
+                            // "on <n>"/"off <n>" payload (n = the server's
+                            // SEG_TURN_ENDs already broadcast), consumed
+                            // inline: a control signal (the speaker icon),
+                            // never a segment.  The FIRST state of this
+                            // connection (the connect replay) re-syncs the
+                            // uplink counter: a tab that outlived a server
+                            // restart (or joined late) starts at zero and
+                            // its "D<n>" would never match the server's
+                            // pending wait.  Later states (toggles) carry
+                            // the count too, ignored -- every broadcast
+                            // turn end has already been counted here.
+                            audioState = (data.startsWith('on', i + 1)) ? 'on' : 'off';
+                            let sp = data.indexOf(' ', i + 1);
+                            let end = (sp >= 0) ? sp : i + 1 + ((audioState === 'on') ? 2 : 3);
+                            if (sp >= 0) {
+                                let d = sp + 1;
+                                while (d < data.length &&
+                                       data[d] >= '0' && data[d] <= '9') d++;
+                                if (!audioStateSynced && d > sp + 1) {
+                                    audioTurnCount =
+                                        parseInt(data.substring(sp + 1, d), 10);
+                                }
+                                audioStateSynced = true;
+                                end = d - 1;
+                            }
+                            i = end;
+                            pendingType = null;
+                            if (audioState === 'on' && !audioHintShown) {
+                                ensureAudioCtx();
+                                if (audioCtx && audioCtx.state !== 'running') {
+                                    // Autoplay policy: the context starts
+                                    // suspended and needs one user gesture.
+                                    // The one-time hint points at it (a
+                                    // later speed frame or the unlock
+                                    // itself clears the bar).
+                                    audioHintShown = true;
+                                    setStatus('Click the page once to enable audio', 'connected');
+                                }
+                            }
                             applyAudioIcon();
+                            if (audioState === 'on') pumpAudio();
                         } else {
                             pendingType = ch;
                         }
@@ -2290,7 +2660,9 @@
                 }
 
                 if (lastIdx < data.length) {
-                    attachPayload(pendingType, escapeMth(data.substring(lastIdx)));
+                    const chunk = escapeMth(data.substring(lastIdx));
+                    if (pendingType === SEG_AUDIO_PARA) queueAudioPara(chunk);
+                    else attachPayload(pendingType, chunk);
                 }
                 coalesceSegments();
 
@@ -2339,6 +2711,10 @@
                 // Server state is unknown while the socket is down; the
                 // reconnect replay restores the icon if audio is on.
                 audioIcon.style.display = 'none';
+                // No auto-reconnect: the socket is gone and the pending
+                // queue can never report (the server's fail-open resolves
+                // the prompt), so stop the in-flight audio.
+                audioFlush();
             };
         }
 

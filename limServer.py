@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 import asyncio
-import contextlib
 import os
 import re
 import secrets
 import socket
-import time
 from pathlib import Path
 from aiohttp import web
 
@@ -25,10 +23,11 @@ os.makedirs(LIM_CONFIG_DIR, exist_ok=True)
 
 FIFO_PATH = os.path.join(LIM_CONFIG_DIR, "lim.fifo")
 
-# The server -> lim event FIFO: one byte written when a turn's last
-# segment has been released to the browser (see _turn_displayed_notify);
-# lim blocks on a read of it to defer the >>> prompt (no polling).  Only
-# used while audio is on (lim sends the request only then).
+# The server -> lim event FIFO: one byte written when the browser reports
+# a turn's last paragraph displayed (or a fail-open resolves the wait;
+# see _turn_displayed_notify); lim blocks on a read of it to defer the
+# >>> prompt (no polling).  Only used while audio is on (lim sends the
+# request only then).
 EVENTS_PATH = os.path.join(LIM_CONFIG_DIR, "lim.events")
 
 # Configurable port via environment variable (default: 8765)
@@ -108,9 +107,23 @@ def allowed_ws_origins():
 # content.  SEG_AUDIO is a command from lim (payload on/off -- the
 # in-session /audio toggle, plus the off that lim asserts at session
 # start and clean exit; pause/resume -- the interrupted-turn temporary
-# mute and its /continue re-open), handled by the consumer.  The server
-# -> browser side carries only the display segments plus the speaker-
-# icon state (SEG_AUDIO_STATE, shown while the speech gate is open).
+# mute and its /continue re-open), handled by the consumer.
+# The server -> browser side carries the display segments, the speaker-
+# icon state (SEG_AUDIO_STATE, payload "on"/"off" plus a SEG_TURN_END
+# count -- the connect replay's count re-syncs a (re)connecting tab's
+# uplink counter, see _state_payload), the speech queue commands (SEG_AUDIO
+# payload pause/resume/off/flush -- the browser's playback queue mirrors
+# the server's gate, see the TTS note), SEG_AUDIO_PARA (a spoken
+# paragraph's text, paired with the binary PCM frame that precedes it on
+# the wire -- the browser plays the frame and paces its display to the
+# playback), and binary PCM frames (byte 0x01, a uint32-LE sample rate, a
+# reserved zero byte -- the payload offset must be even for the browser's
+# Int16Array view -- then int16-LE mono samples; the browser's Web Audio
+# plays them, the server does no playback of its own).  The browser ->
+# server uplink is
+# one text message type, "D<n>" (the n-th turn's last paragraph has
+# reached the page -- at the browser's playback pace, not the wire's;
+# see _turn_displayed_notify).
 SEG_RELOAD     = '\x01'
 SEG_LLM_TEXT   = '\x02'
 SEG_TOOL_LABEL = '\x03'
@@ -125,91 +138,95 @@ SEG_NOTIFY     = '\x09'
 # \x0a is out).  Never in the lim -> server FIFO, so it is NOT in
 # SEG_PREFIXES (the consumer would split LLM text on every newline).
 SEG_AUDIO_STATE = '\x13'
+# A spoken paragraph, server -> browser ONLY (payload: the paragraph
+# text, SEG_LLM_TEXT's stream encoding).  It pairs with the binary PCM
+# frame that precedes it on the wire (absent when nothing could be
+# synthesized -- the browser then displays it without audio).  Like
+# SEG_AUDIO_STATE it never rides the lim -> server FIFO, so it is NOT in
+# SEG_PREFIXES (the consumer would split LLM text on it).
+SEG_AUDIO_PARA  = '\x14'
 SEG_PREFIXES = (SEG_RELOAD, SEG_LLM_TEXT, SEG_TOOL_LABEL, SEG_HTML,
                 SEG_SPEED, SEG_THINK, SEG_TURN_END, SEG_AUDIO, SEG_NOTIFY)
 
 # ---------------------------------------------------------------------------
-# Spoken audio (server-side TTS): display paced to speech, at the
-# paragraph level
+# Spoken audio: server-side TTS, client-side playback and pacing
 # ---------------------------------------------------------------------------
-# voice.py at the paragraph level.  voice.py runs an LLM in a blocking
-# loop where print(ready) and speak(ready) for each completed sentence
-# happen in the same thread, so display and audio advance in lockstep,
-# sentence by sentence.  lim is the same machine one level up: the FIFO
-# carries the LLM output as SEG_* segments, and this server's consumer
-# HOLDS every segment in arrival order (_hold) and RELEASES them in
-# order: non-LLM segments verbatim when reached, SEG_LLM_TEXT
-# paragraph-by-paragraph -- split at the blank line, voice.py's sentence
-# unit raised to the paragraph (the unit the viewer's progressive
-# renderer commits).  Each released paragraph is then spoken directly
-# from the held text: clean_for_speech (the server mirror of the
-# viewer's textForSpeech, plus voice.py's REPLACE_MAP), then voice.py's
-# speak() with lim's voice (af_bella, speed 1.2, en-us): word-boundary
-# pieces of at most TTS_MAX_CHARS, each piece synthesized while the
-# previous audio still plays (the non-blocking play frees the loop --
-# voice.py's prefetch), held to max(now, previous end + MIN_GAP),
-# played non-blocking, a dead device retried every 2 s.  The display
-# therefore runs on the same paragraph as the audio -- each paragraph
-# reaches the browser just before its own audio starts (not during the
-# previous one), so the story can no longer be fully written out while
-# the voice is on the first sentences.
+# The FIFO carries the LLM output as SEG_* segments, and this server's
+# consumer HOLDS every segment in arrival order (_hold) and RELEASES them
+# in order: non-LLM segments verbatim when reached, SEG_LLM_TEXT
+# paragraph-by-paragraph -- split at the blank line, the unit the
+# viewer's progressive renderer commits.  Each released paragraph is
+# synthesized (clean_for_speech -- the server mirror of the viewer's
+# textForSpeech, plus voice.py's REPLACE_MAP -- then Kokoro with lim's
+# voice, af_bella, speed 1.2, en-us) and handed to the browser as a
+# pair: a binary PCM frame (int16-LE mono) followed by a SEG_AUDIO_PARA
+# segment carrying the paragraph text.  Synthesis stays on the server
+# (the slow part); the server never plays anything -- the browser's Web
+# Audio does.
 #
-# Fail open (hard constraint): the pacing gate
-# (_audio_on and _tts is not None and not _tts_broken) is re-checked at
-# every LLM segment; while it is closed the whole hold is released
-# immediately, verbatim, unspoken -- on /audio off, and after
-# TTS_PLAY_FAIL_LIMIT consecutive failed playbacks (a dead device drops
-# the server to text-only; /audio on retries).  A dead audio device must
-# never wedge the display.  A punctuation-only or all-code paragraph
-# cleans to nothing and is simply released without speech (a zero-phoneme
-# piece crashes kokoro_onnx); one bad piece's synthesis failure is
-# skipped, not fatal.  The only text that can sit in the hold is an open
-# paragraph of a still-streaming run: once the run closes (a later
-# segment -- turn end, a tool call -- follows) its remainder is the final
-# paragraph, released and spoken like any other (voice.py's end-of-turn
-# flush).
+# Playback and display pacing move to the browser with the audio: the
+# viewer (viewer.js) enqueues each (text, PCM) pair and, with Web
+# Audio's sample-accurate scheduling, displays each paragraph just
+# before its own audio starts, a fixed gap (AUDIO_MIN_GAP) between
+# paragraphs.  The browser owns the playback clock, so display and audio
+# cannot drift -- and with it the server-side pacing is gone: no
+# predicted playback end, no sounddevice, no dead-device failure class
+# (a dead or locked browser audio device fails open in the viewer --
+# text released, audio dropped -- with no round-trip).  The server's
+# drain runs at synthesis speed, so by the time a turn ends the browser
+# usually holds the whole turn's audio and plays it out alone.
+#
+# Fail open (hard constraint): the gate (_audio_on and _tts is not
+# None) is re-checked at every LLM segment; while it is closed the whole
+# hold is released immediately, verbatim, unspoken -- on /audio off, or
+# when the TTS model will not load.  Unspoken text must never be
+# withheld.  A punctuation-only or all-code paragraph cleans to nothing,
+# and a paragraph whose pieces all fail synthesis goes out as
+# SEG_AUDIO_PARA without a PCM frame -- the browser displays it without
+# audio (a zero-phoneme piece crashes kokoro_onnx; one bad piece's
+# synthesis failure is skipped, not fatal).  The only text that can sit
+# in the hold is an open paragraph of a still-streaming run: once the
+# run closes (a later segment -- turn end, a tool call -- follows) its
+# remainder is the final paragraph, sent like any other.
 #
 # A control write can sit in the FIFO queue behind the LLM backlog (the
 # LLM outruns the speech), so the release loop scans the queue at every
 # paragraph boundary (_pending_signal) and applies the first pending
 # control at the boundary, not after the whole backlog: 'off' (lim's
-# clean exit sends the same off) closes the gate and releases the rest
-# verbatim, unspoken; 'turn' (an LLM-text prefix after a SEG_TURN_END --
-# the user typed a new prompt) or 'reload' (a SEG_RELOAD -- /load
-# rebuild) preempts the speech: the old turn's remainder, in the hold
-# and in the queue, is released verbatim, unspoken, and the new turn is
-# spoken as soon as it arrives, so a prompt never waits for the previous
-# turn's audio and the conversation stays in sync.  The in-flight
-# playback tail is stopped (best effort); at most one paragraph's tail
-# is ever cut (the in-flight paragraph's pieces finish, the next
-# boundary applies the control).
+# clean exit sends the same off) closes the gate, tells the browser to
+# flush its queue (the queued audio is released as plain text, sent
+# BEFORE the hold's verbatim release -- the queue content precedes the
+# hold's), and releases the rest verbatim, unspoken; 'pause' (lim's
+# interrupted-turn temporary mute) closes the gate, keeps the hold for
+# the resume, and tells the browser to stop and hold its queue (a
+# 'resume' -- a /continue -- reopens both, the held audio re-spoken from
+# its paragraph before the new text); 'turn' (an LLM-text prefix after a
+# SEG_TURN_END -- the user typed a new prompt) or 'reload' (a SEG_RELOAD
+# -- /load rebuild) preempts the speech: the browser's queue is flushed
+# to plain text, the old turn's hold remainder is released verbatim, and
+# the new turn is sent as soon as it arrives -- a prompt never waits for
+# the previous turn's audio and the conversation stays in sync.
+#
+# The >>> prompt deferral (lim's SEG_TURN_NOTIFY, the lim.events reply)
+# follows the browser's playback pace, not the wire's: the viewer sends
+# "D<n>" (n = the SEG_TURN_ENDs it has seen -- the server counts the
+# same way, so the counts agree) when the n-th turn's last paragraph
+# reaches its page, and the server writes the reply byte on that uplink,
+# with fail-opens for a closed gate, a missing browser, and a browser
+# that leaves (see _turn_displayed_notify / _on_browser_displayed).
 #
 # Audio is per-session: lim asserts off at session start (a fresh
 # process silences a server left on by a crashed predecessor) and on
 # clean exit, and /audio on is the in-session opt-in.  A server restart
 # (reboot, /reset) starts fresh with audio off.  The Kokoro model
-# (kokoro_onnx + sounddevice) loads lazily on the first /audio on (a
-# couple of seconds; the TTS dependencies are not required at all when
-# audio is never used).
-# The browser is a pure display: it sends nothing (the old render-chunk
-# uplink is gone) and does no TTS of its own; the only audio-related
-# downlink is the speaker-icon state (SEG_AUDIO_STATE, shown while the
-# speech gate is open), and the lim -> server SEG_AUDIO command is
-# consumed by the FIFO consumer (no console status lines: the icon in
-# the browser's status bar carries the state).
-#
-# The prefetch is voice.py's own mechanism, at the paragraph level:
-# the play is non-blocking and the speak loop moves on right away, so
-# the next paragraph's pieces are synthesized while the current audio
-# is still playing.  The pacing line (delay = _last_speak_end +
-# MIN_GAP - now, voice.py's) is a floor: the inter-paragraph pause is
-# MIN_GAP whenever the next piece's synthesis finishes before the
-# previous playback ends + MIN_GAP, else the synthesis excess --
-# MIN_GAP enforces the natural pause only when needed.  The consumer
-# is the single task that speaks, so at most one Kokoro run is in
-# flight at any moment.  The display is unaffected (on the same
-# paragraph as the audio); an off (or a turn/reload preemption)
-# releases the held remainder unspoken.
+# (kokoro_onnx) loads lazily on the first /audio on (a couple of
+# seconds; the TTS dependency is not required at all when audio is never
+# used).  The browser sends nothing but the "D<n>" display replies (the
+# old render-chunk uplink stays gone), does no TTS of its own, and
+# unlocks its AudioContext on a user gesture (a browser autoplay policy,
+# not a LIM one): until then the viewer fails open to text, as with a
+# closed gate.  No console status lines: the icon in the browser's
+# status bar carries the state.
 TTS_MODEL_PATH = os.environ.get('LIM_TTS_MODEL',
                                 os.path.join(os.environ.get('HOME', '/tmp'), 'kokoro-v1.0.onnx'))
 TTS_VOICES_PATH = os.environ.get('LIM_TTS_VOICES',
@@ -236,17 +253,15 @@ def _tts_voice():
     except OSError:
         pass
     return os.environ.get('LIM_VOICE', 'af_bella')
-# The release/speech unit is the paragraph (the blank-line unit the
-# viewer's progressive renderer commits): typical paragraphs are a
-# single Kokoro synthesis, so MIN_GAP lands at paragraph breaks (where
-# the reader's eye also pauses).  A paragraph is cut into word-boundary
-# pieces of at most TTS_MAX_CHARS only when oversized -- the
-# paragraph-level analog of voice.py's 200-char sentence pieces: it
-# bounds one synthesis's latency and the dead-device failure-retry
-# window for monster paragraphs.
+# The paragraph (the blank-line unit the viewer's progressive renderer
+# commits) is still the release unit: typical paragraphs are a single
+# Kokoro synthesis, so the inter-paragraph pause lands where the
+# reader's eye also pauses.  A paragraph is cut into word-boundary
+# pieces of at most TTS_MAX_CHARS only when oversized: it bounds one
+# synthesis's latency for monster paragraphs.  The pieces are
+# concatenated into one PCM frame -- the cut point is a word boundary
+# and Kokoro's trimmed output carries its own trailing silence.
 TTS_MAX_CHARS = int(os.environ.get('LIM_TTS_MAX_CHARS', '1000'))
-MIN_GAP = 0.5         # voice.py: minimum seconds between playback chunks
-TTS_PLAY_FAIL_LIMIT = 10  # consecutive failed playbacks before dropping to text-only
 
 # voice.py's pronunciation map, applied to the held paragraph text
 # (clean_for_speech).
@@ -262,23 +277,6 @@ REPLACE_MAP = {
     "Mmm": "Yum",
     "Mmmm": "Yum",
 }
-
-
-@contextlib.contextmanager
-def _silenced_stderr():
-    """Temporarily redirect fd 2 to /dev/null.
-    PortAudio/ALSA print C-level error messages straight to stderr whenever
-    playback fails on a dead device; redirecting the fd is the only way to
-    keep that noise out of the terminal."""
-    saved_fd = os.dup(2)
-    devnull = os.open(os.devnull, os.O_WRONLY)
-    try:
-        os.dup2(devnull, 2)
-        yield
-    finally:
-        os.dup2(saved_fd, 2)
-        os.close(saved_fd)
-        os.close(devnull)
 
 
 # The think-tag literals, assembled from pieces so this file never embeds
@@ -316,33 +314,19 @@ def clean_for_speech(text: str) -> str:
 
 # --- TTS engine state ---
 # The consumer is the single event-loop task that reads the FIFO, holds
-# the segments, and releases + speaks them, so everything here is
-# serialized by the loop; voice.py's audio_lock exists only to serialize
-# speak() calls, which are already serial here.
+# the segments, and releases + synthesizes them, so everything here is
+# serialized by the loop (at most one Kokoro run in flight at a moment).
 _tts = None             # Kokoro instance (lazy-loaded on first /audio on)
 _tts_load_attempted = False
 _audio_on = False       # /audio on received and the TTS model loaded
 _paused = False         # temporary mute (lim's interrupted turn): the
-                        # unspoken hold is KEPT, to be spoken on a
-                        # 'resume' (/continue) before the new text
-_prefetched_para = None  # the next paragraph, synthesized (prefetched)
-                         # while the previous audio plays (released to the
-                         # browser at its first playback); if its audio is
-                         # still playing at a pause it is stopped and pushed
-                         # back to the front of the hold (marked released) so
-                         # the resume re-speaks it
-_last_speak_end = 0.0   # when the current playback ends (voice.py)
-_sd = None              # sounddevice module (lazy-loaded with the model)
-_tts_broken = False     # device failed repeatedly: text-only until /audio on
-_tts_play_fails = 0     # consecutive failed playbacks (reset on a success)
+                        # unspoken hold is KEPT for a 'resume'
+                        # (/continue); the browser's queue holds its side
 
 # The hold: every parsed segment, in arrival order, until released
 # (see the TTS design note above).  LLM-text runs are merged on append,
 # so a run is one item no matter how many FIFO chunks it arrived in.
-# An item is [seg_type, payload, released]: released marks text that is
-# already in the browser (the pause-held prefetched paragraph, pushed
-# back on pause) -- it is never re-broadcast.
-_hold = []               # ordered [seg_type, payload, released] triples
+_hold = []               # ordered [seg_type, payload] pairs
 # Set while the release loop drains the remainder of a preempted turn
 # verbatim, unspoken (a new turn -- LLM text after a SEG_TURN_END -- or a
 # reload arrived while the speech was in flight); cleared on the
@@ -374,14 +358,6 @@ def _chunks(text):
     return pieces
 
 
-async def _pace():
-    """Hold until max(now, previous playback end + MIN_GAP) --
-    voice.py's last_speak_end + min_gap pacing."""
-    delay = _last_speak_end + MIN_GAP - time.time()
-    if delay > 0:
-        await asyncio.sleep(delay)
-
-
 def _broadcast(seg_type, payload=''):
     """Send one segment (prefix + payload) to all connected browsers,
     keeping the wire format the viewer expects.  Called from the consumer
@@ -397,29 +373,37 @@ def _broadcast(seg_type, payload=''):
             print(f"[WARNING] Send failed for a client: {e}")
 
 
+def _state_payload(on, turn_count):
+    """A SEG_AUDIO_STATE payload: "on"/"off" plus a SEG_TURN_END count.
+    A browser re-syncs its uplink counter from the count in the FIRST
+    state it sees on a connection (the connect replay): a tab that
+    outlived a server restart (or joined late) starts at zero and its
+    "D<n>" would never match the server's pending wait, wedging the
+    prompt.  Later states (toggles) carry the count too, but the
+    browser ignores it (it has already seen every broadcast turn end)."""
+    return ('on ' if on else 'off ') + str(turn_count)
+
+
 def _broadcast_audio_state():
-    """The browser's speaker icon (status bar): shown only while the
-    speech gate is open (paused and off both hide it).  Replayed to
-    late-connecting browsers via _last_audio_state."""
+    """The browser's speaker icon (status bar): shown while the speech
+    gate is on (SEG_AUDIO_STATE).  Replayed to late-connecting browsers
+    via _last_audio_state."""
     global _last_audio_state
-    _last_audio_state = 'on' if _audio_on else 'off'
+    _last_audio_state = _state_payload(_audio_on, _turn_count)
     _broadcast(SEG_AUDIO_STATE, _last_audio_state)
 
 
 async def _ensure_tts(loop):
-    """Lazily load sounddevice + Kokoro on the first /audio on (model load
-    takes a couple of seconds; not paid at server startup, and the TTS
-    dependencies are not required at all when audio is never used).
-    Returns True when speaking is possible."""
-    global _tts, _tts_load_attempted, _sd
+    """Lazily load Kokoro on the first /audio on (model load takes a couple
+    of seconds; not paid at server startup, and the TTS dependency is not
+    required at all when audio is never used).  Returns True when speaking
+    is possible."""
+    global _tts, _tts_load_attempted
     if _tts_load_attempted:
         return _tts is not None
     _tts_load_attempted = True
 
     def _load():
-        global _sd
-        import sounddevice as sd
-        _sd = sd
         from kokoro_onnx import Kokoro
         return Kokoro(TTS_MODEL_PATH, TTS_VOICES_PATH)
 
@@ -432,124 +416,97 @@ async def _ensure_tts(loop):
         return False
 
 
-async def _play_piece(samples, sr):
-    """Start one piece's non-blocking playback (voice.py's dead-device
-    retry loop, bounded): while the device is gone the same piece is
-    retried every 2 s; after TTS_PLAY_FAIL_LIMIT consecutive failed
-    playbacks _tts_broken is set and the server drops to text-only
-    (/audio on retries).  A successful play sets _last_speak_end, the
-    pacing anchor (voice.py's last_speak_end)."""
-    global _last_speak_end, _tts_broken, _tts_play_fails
-    while True:
-        if not _audio_on:
-            return          # /audio off: cancel pending playback
-        try:
-            # stderr is redirected while the device may be dead,
-            # so PortAudio/ALSA cannot spam the terminal.
-            with _silenced_stderr():
-                _sd.play(samples, sr, blocking=False)
-            _last_speak_end = time.time() + len(samples) / sr
-            _tts_play_fails = 0
-            return
-        except Exception:
-            # Device unavailable (e.g. Bluetooth out of range): wait
-            # 2 s and retry this same piece, up to TTS_PLAY_FAIL_LIMIT
-            # times, then give up on audio rather than wedging the
-            # display (the fail-open gate releases the held rest).
-            _tts_play_fails += 1
-            if _tts_play_fails >= TTS_PLAY_FAIL_LIMIT:
-                _tts_broken = True
-                print(f"[TTS] Audio device unavailable after "
-                      f"{TTS_PLAY_FAIL_LIMIT} failed playbacks; "
-                      f"continuing without audio (/audio on retries).")
-                return
-            await asyncio.sleep(2)
-
-
-async def _speak_paragraph(para, loop, released=False):
-    """Speak one released paragraph (voice.py's speak(), at the
-    paragraph level): clean it, cut it into word-boundary pieces of at
-    most TTS_MAX_CHARS (voice.py's max_chars, raised to the paragraph
-    level -- a typical paragraph is a single piece, the cut bounds one
-    synthesis's latency for monster paragraphs), and speak the pieces
-    in order, each: synthesized (while the previous audio still plays
-    -- the non-blocking play freed the loop; that is the prefetch, so
-    the first piece pays no synthesis time in the inter-paragraph
-    pause, the first paragraph excepted), held to
-    max(now, previous end + MIN_GAP) (voice.py's delay line -- a floor,
-    MIN_GAP only when needed), played non-blocking.  The paragraph is
-    released to the browser just before its first playback starts (the
-    display runs on the same paragraph as the audio, not one ahead); a
-    paragraph that ends up unspoken (not speakable, failed synthesis,
-    or the gate closed before playback) is released immediately instead
-    (fail open: never withhold text that will not be spoken).  The gate
-    is re-checked per piece, so /audio off (or a broken device) stops
-    the rest in flight (the pacing gate's fail-open releases the held
-    remainder).  Not speakable (empty after cleaning) and
-    non-alphanumeric pieces (zero phonemes crash kokoro_onnx) are
-    skipped: no speech, no wedge.  One bad piece's synthesis failure is
-    skipped, not fatal (voice.py's speak() runs unguarded and dies --
-    lim keeps going).  `released` marks the pause-held prefetched
-    paragraph on its resume re-speak: it is already in the browser, so
-    it is never broadcast again."""
-    global _prefetched_para
-    text = clean_for_speech(para)
-    if not text:
-        if not released:
-            _broadcast(SEG_LLM_TEXT, para)   # not speakable: release it now
+def _send_audio_pcm(sr, data):
+    """One PCM frame (a WebSocket BINARY message) to every connected
+    browser: byte 0x01 (PCM v1), a uint32-LE sample rate, a reserved
+    zero byte (keeps the payload on an even offset -- an Int16Array
+    view), int16-LE mono samples.  It precedes the SEG_AUDIO_PARA
+    segment it pairs with on the wire (WebSocket order is the pairing's
+    contract; a SEG_AUDIO_PARA without a preceding frame is a paragraph
+    with no speech).  Scheduled, not awaited (mirrors _broadcast's
+    reader pattern)."""
+    if not clients:
         return
-    played = False
-    for piece in _chunks(text):
-        if not (_audio_on and not _tts_broken):
-            break           # gate closed: the post-loop line releases it
-        # Non-alphanumeric pieces (a lone ellipsis or dash) phonemize to
-        # nothing and crash kokoro_onnx's empty concatenate -- skip them.
-        if not any(c.isalnum() for c in piece):
-            continue
+    frame = b'\x01' + int(sr).to_bytes(4, 'little') + b'\x00' + data
+    for client in list(clients):
         try:
-            samples, sr = await loop.run_in_executor(
-                None, _tts.create, piece, TTS_VOICE, TTS_SPEED, TTS_LANG)
+            asyncio.ensure_future(client.send_bytes(frame))
         except Exception as e:
-            # One bad piece must not kill the rest of the paragraph.
-            print(f"[TTS] Synthesis failed, piece skipped: {e}")
-            continue
-        if samples is None or len(samples) == 0:
-            continue        # nothing to play for this piece
-        await _pace()
-        if not played:
-            # The display runs on the same paragraph as the audio: the
-            # text reaches the browser just before its first playback
-            # starts (the audio pacing itself is untouched).  A
-            # pause-held paragraph (released) is already in the browser.
-            if not released:
-                _broadcast(SEG_LLM_TEXT, para)
-            played = True
-            _prefetched_para = para
-        await _play_piece(samples, sr)
-    if not played and not released:
-        _broadcast(SEG_LLM_TEXT, para)   # unspoken: release it, fail open
+            print(f"[WARNING] PCM send failed for a client: {e}")
+
+
+def _pcm16(samples):
+    """Kokoro's float32 output ([-1, 1]) to int16-LE bytes."""
+    import numpy as np
+    a = np.clip(np.asarray(samples, dtype=np.float32) * 32767.0,
+                -32768, 32767)
+    return a.astype('<i2').tobytes()
+
+
+async def _send_paragraph(para, loop):
+    """Send one released paragraph to the browser (the server-side half
+    of the client-side pacing): clean it (clean_for_speech), cut it into
+    word-boundary pieces of at most TTS_MAX_CHARS (a typical paragraph
+    is a single piece; the cut bounds one synthesis's latency for
+    monster paragraphs), synthesize the pieces (each in the executor --
+    the prefetch, now for free: the drain no longer paces, so the
+    browser plays the previous paragraphs while the next ones are
+    synthesized), concatenate them into one PCM frame, and send frame +
+    SEG_AUDIO_PARA (the browser displays the text when its audio
+    starts).  Fail open: a paragraph that synthesizes nothing (not
+    speakable, or every piece failed) goes out as SEG_AUDIO_PARA
+    without a frame -- the browser displays it, without audio, and
+    never withholds it.  One bad piece's synthesis failure is skipped,
+    not fatal; non-alphanumeric pieces (a lone ellipsis or dash)
+    phonemize to nothing and crash kokoro_onnx's empty concatenate, so
+    they are skipped."""
+    text = clean_for_speech(para)
+    pcm = None
+    sr = 0
+    if text:
+        parts = []
+        for piece in _chunks(text):
+            if not any(c.isalnum() for c in piece):
+                continue
+            try:
+                samples, sr = await loop.run_in_executor(
+                    None, _tts.create, piece, TTS_VOICE, TTS_SPEED, TTS_LANG)
+            except Exception as e:
+                # One bad piece must not kill the rest of the paragraph.
+                print(f"[TTS] Synthesis failed, piece skipped: {e}")
+                continue
+            if samples is None or len(samples) == 0:
+                continue        # nothing to play for this piece
+            parts.append(_pcm16(samples))
+        if parts:
+            pcm = b''.join(parts)
+    if pcm is not None:
+        _send_audio_pcm(sr, pcm)
+        _broadcast(SEG_AUDIO_PARA, para)
 
 
 def _hold_append(seg_type, payload):
     """Append a parsed segment to the hold, merging a SEG_LLM_TEXT
     continuation into the open run (a FIFO read can split one run across
     queue items; _split_segments re-issues the continuation as LLM text
-    via the pending type).  A released (pause-held) item never merges:
-    new text is a new run after it."""
+    via the pending type)."""
     if (seg_type == SEG_LLM_TEXT and _hold
-            and _hold[-1][0] == SEG_LLM_TEXT and not _hold[-1][2]):
+            and _hold[-1][0] == SEG_LLM_TEXT):
         _hold[-1][1] += payload
     else:
-        _hold.append([seg_type, payload, False])
+        _hold.append([seg_type, payload])
 
 
 def _flush_hold():
     """Fail-open release: broadcast everything held, verbatim, in order,
-    unspoken, and empty the hold (released items are already in the
-    browser and are skipped).  Used on /audio off and lim exit."""
-    for seg_type, payload, released in _hold:
-        if not released:
-            _broadcast(seg_type, payload)
+    unspoken, and empty the hold.  Used on /audio off and lim exit.
+    The browser's queue (the already-sent, earlier paragraphs) must be
+    flushed BEFORE this runs -- the queue content precedes the hold's."""
+    global _turn_broadcast
+    for seg_type, payload in _hold:
+        _broadcast(seg_type, payload)
+        if seg_type == SEG_TURN_END:
+            _turn_broadcast += 1
     _hold.clear()
 
 
@@ -596,55 +553,50 @@ def _pending_signal(queue):
 
 
 async def _release(queue):
-    """Drain the hold in order (the display): non-LLM segments verbatim
-    when reached; a SEG_LLM_TEXT run paragraph-by-paragraph -- each
-    paragraph is spoken from the held text and released to the browser
-    just before its first playback starts, so the display runs on the
-    same paragraph as the audio (the voice.py lockstep, at the
-    paragraph level).  The gate
-    (_audio on, model loaded, device not broken) is re-checked at every
-    LLM segment: while it is closed the whole run is released verbatim,
-    unspoken (fail open -- a dead device or /audio off must never wedge
-    the display).  At every paragraph boundary the FIFO queue is scanned
-    for a pending control (_pending_signal): an off or a pause applies
-    at the boundary instead of after the whole LLM backlog (the pause
-    stops the prefetched paragraph -- the next one, synthesized over
-    the current audio -- and keeps it held for a later resume); a new
-    turn or a
-    reload preempts the speech (the old turn's remainder is released
-    verbatim, unspoken -- _preempt -- and the new turn is spoken as
-    soon as it arrives).  An LLM run with no blank line holds an open
+    """Drain the hold in order: non-LLM segments verbatim when reached;
+    a SEG_LLM_TEXT run paragraph-by-paragraph -- each paragraph is
+    synthesized and sent to the browser as a (PCM frame, SEG_AUDIO_PARA)
+    pair, which the browser displays in step with its own playback
+    (client-side pacing; the drain itself runs at synthesis speed).
+    The gate (_audio on, model loaded) is re-checked at every LLM
+    segment: while it is closed the whole run is released verbatim,
+    unspoken (fail open -- /audio off or a TTS that will not load must
+    never wedge the display).  At every paragraph boundary the FIFO
+    queue is scanned for a pending control (_pending_signal): an off
+    applies at the boundary (the browser's queue is flushed BEFORE the
+    hold's verbatim release -- the queue content precedes the hold's);
+    a pause applies at the boundary and stops the browser's queue (the
+    hold keeps the unsent remainder for the resume); a new turn or a
+    reload preempts the speech (the browser's queue is flushed to plain
+    text, the hold remainder goes out verbatim, and the new turn is
+    sent as soon as it arrives -- a prompt never waits for the previous
+    turn's audio).  An LLM run with no blank line holds an open
     paragraph: while the run is still streaming (nothing held behind it)
-    the release waits for more text; once the run is closed (a later
+    the release waits for more text; once the run closes (a later
     segment -- turn end, a tool call -- follows) its remainder is the
-    final paragraph, released and spoken like any other (voice.py's
-    end-of-turn flush)."""
-    global _preempt
+    final paragraph, sent like any other."""
+    global _preempt, _turn_broadcast
     loop = asyncio.get_running_loop()
     while _hold:
         if _paused and _hold[0][0] == SEG_LLM_TEXT:
             return          # paused: keep the unspoken remainder
-        seg_type, payload, released = _hold[0]
+        seg_type, payload = _hold[0]
         if seg_type != SEG_LLM_TEXT:
             _broadcast(seg_type, payload)
+            if seg_type == SEG_TURN_END:
+                _turn_broadcast += 1
             _hold.pop(0)
             continue
-        if not (_audio_on and _tts is not None and not _tts_broken):
+        if not (_audio_on and _tts is not None):
             # Gate closed: release the whole run, verbatim, unspoken.
-            # A released (pause-held) paragraph is already in the
-            # browser.
-            if not released:
-                _broadcast(seg_type, payload)
             _hold.pop(0)
+            _broadcast(SEG_LLM_TEXT, payload)
             continue
         if _preempt:
-            # Preempted turn: the remainder is released verbatim,
-            # unspoken; the new turn (after the turn end / reload) is
-            # spoken as usual.  A released (pause-held) paragraph is
-            # already in the browser.
-            if not released:
-                _broadcast(seg_type, payload)
+            # Preempted turn: the remainder goes out verbatim, unspoken;
+            # the new turn (after the turn end / reload) is sent as usual.
             _hold.pop(0)
+            _broadcast(SEG_LLM_TEXT, payload)
             continue
         sig = _pending_signal(queue)
         if sig == 'off':
@@ -654,13 +606,13 @@ async def _release(queue):
             _apply_pause()
             return
         if sig in ('turn', 'reload'):
-            # A new turn (or a /load rebuild) is queued: stop this
-            # turn's speech (the in-flight tail included, best effort)
-            # and release the remainder verbatim, unspoken.
+            # A new turn (or a /load rebuild) is queued: the browser
+            # still holds this turn's audio -- flush it to plain text
+            # NOW (before the verbatim tail below), then the old turn's
+            # remainder goes out unspoken and the new turn is sent as
+            # soon as it arrives.
             _preempt = True
-            if _sd is not None:
-                with contextlib.suppress(Exception), _silenced_stderr():
-                    _sd.stop()
+            _broadcast(SEG_AUDIO, 'flush')
             continue
         br = payload.find('\n\n')
         if br < 0 and len(_hold) == 1:
@@ -671,54 +623,54 @@ async def _release(queue):
             _hold[0][1] = rest
         else:
             _hold.pop(0)
-        # _speak_paragraph releases para to the browser itself: just
-        # before its first playback starts (speakable), or immediately
-        # (unspoken -- fail open); a released (pause-held) paragraph is
-        # re-spoken without re-broadcasting.
-        await _speak_paragraph(para, loop, released)
+        await _send_paragraph(para, loop)
 
 
 def _apply_pause():
     """The temporary mute (lim's interrupted audio turn): close the
-    gate and KEEP the unspoken remainder held -- a later 'resume' (a
-    /continue) reopens the gate and speaks it before the new text, so
-    the speech picks up where it stopped.  The prefetched paragraph
-    (the next one -- synthesized over the previous paragraph's audio,
-    its first playback just started when the pause lands) is stopped
-    and pushed back to the front of the hold, marked released: it is
-    out of the hold but already in the browser, so the resume re-speaks
-    it from the start without re-broadcasting it.  A paragraph whose
-    audio has already ended is fully heard and is not held.
-    Idempotent."""
-    global _audio_on, _paused, _prefetched_para
+    gate and KEEP the unspoken hold (a later 'resume' -- a /continue --
+    reopens it and sends that remainder before the new text); tell the
+    browser to stop and hold its queue (it re-speaks the held audio from
+    its paragraph on the resume).  The interrupted turn is never
+    display-waited (lim sends no SEG_NOTIFY for it), so a wait in flight
+    -- a Ctrl+C that cancels it -- is resolved now: its byte is stale
+    (drained by lim's next wait) or wakes the poll the interrupt is also
+    waking.  Idempotent."""
+    global _audio_on, _paused, _displayed_pending
     if not _audio_on or _paused:
         return
     _paused = True
     _audio_on = False
-    if _prefetched_para is not None and time.time() < _last_speak_end:
-        if _sd is not None:
-            with contextlib.suppress(Exception), _silenced_stderr():
-                _sd.stop()
-        _hold.insert(0, [SEG_LLM_TEXT, _prefetched_para, True])
-    _prefetched_para = None
+    if _displayed_pending >= 0:
+        _displayed_pending = -1
+        _write_displayed()
+    _broadcast(SEG_AUDIO, 'pause')
     _broadcast_audio_state()  # gate closed: the icon hides
 
 
 def _audio_off():
-    """The single /audio off path (fail-open): close the gate, release
-    everything held verbatim, unspoken (a paused remainder included),
-    and stop the current playback (best effort).  Idempotent: a
-    repeated off (e.g. the queued command item after a paragraph-
-    boundary pre-apply) is a no-op."""
-    global _audio_on, _paused
+    """The single /audio off path (fail-open): close the gate, tell the
+    browser to flush its queue (the queued audio is released as plain
+    text, no audio -- sent BEFORE the hold's verbatim release, the
+    queue content preceding the hold's), and release everything held
+    verbatim, unspoken (a paused remainder included).  An off is also a
+    session boundary (lim asserts one at session start and on clean
+    exit): a display wait left pending by a lim that is gone cannot be
+    answered (its browser's queue is flushed, its uplink will not
+    come), so it is resolved now (the byte is EPIPE-swallowed, or a
+    stale drain at the next wait).  Idempotent: a repeated off (e.g. the
+    queued command item after a paragraph-boundary pre-apply) is a
+    no-op."""
+    global _audio_on, _paused, _displayed_pending
     if not _audio_on and not _paused:
         return
     _paused = False
     _audio_on = False
+    if _displayed_pending >= 0:
+        _displayed_pending = -1
+        _write_displayed()
+    _broadcast(SEG_AUDIO, 'off')
     _flush_hold()
-    if _sd is not None:
-        with contextlib.suppress(Exception), _silenced_stderr():
-            _sd.stop()
     _broadcast_audio_state()  # gate closed: the icon hides
 
 
@@ -730,24 +682,24 @@ async def _on_audio_toggle(payload):
     (which sends this same off), and /audio on is the in-session
     opt-in; a server restart (reboot, /reset) starts fresh with audio
     off.  'pause' is lim's temporary mute on an interrupted turn: the
-    unspoken remainder stays held.  'resume' (a /continue) reopens the
-    gate without releasing it, so that remainder is spoken before the
-    new text; an explicit 'on' or 'off' instead re-syncs (the paused
-    remainder is released unspoken, like any other held text)."""
-    global _audio_on, _tts_broken, _tts_play_fails, TTS_VOICE, _paused
+    unspoken remainder stays held (the hold and the browser's queue
+    both keep their sides).  'resume' (a /continue) reopens the gate
+    without releasing it, so that remainder is sent before the new text
+    (the browser re-speaks its held audio first, then plays the new
+    pairs); an explicit 'on' instead re-syncs (the paused remainder is
+    released unspoken, the browser's queue flushed to plain text)."""
+    global _audio_on, TTS_VOICE, _paused
     loop = asyncio.get_running_loop()
     if payload == 'on':
-        # (Re)enable: clear any broken state so a recovered device speaks
-        # again without an off/on cycle (if it is still dead it will just
-        # trip the fail limit and drop back to text-only again).
-        _tts_broken = False
-        _tts_play_fails = 0
         if _paused:
             # Explicit toggle: re-sync to the fresh turn -- the paused
             # remainder is released unspoken (the display catches up),
-            # not re-spoken.
+            # not re-spoken.  The browser's queue holds its side: the
+            # off flushes it to plain text BEFORE the hold's verbatim
+            # release (the queue content precedes the hold's).
             _paused = False
             _audio_on = False
+            _broadcast(SEG_AUDIO, 'off')
             _flush_hold()
         if not _audio_on:
             # The current session's voice: a new lim may have picked a
@@ -763,23 +715,22 @@ async def _on_audio_toggle(payload):
                            'background-color:#3a1e1e;border-left:4px solid #f48771;'
                            'border-radius:6px;color:#f48771;">'
                            'Audio unavailable: the TTS model or its Python '
-                           'dependencies (kokoro-onnx, sounddevice) could not '
-                           'be loaded by limServer. '
-                           'Check the server output for details.</div>')
+                           'dependency (kokoro-onnx) could not be loaded by '
+                           'limServer. Check the server output for details.'
+                           '</div>')
     elif payload == 'resume':
         # A /continue after an interrupted turn: reopen the gate and
-        # KEEP the held remainder -- the next _release speaks it before
-        # the new text, so the speech picks up where it stopped.
+        # KEEP the held remainder -- the next _release sends it before
+        # the new text, and the browser re-speaks its held audio first.
         # No-op when the gate is already open (a /continue on a normal
         # turn has nothing to resume).
         if _audio_on and not _paused:
             return
-        _tts_broken = False
-        _tts_play_fails = 0
         TTS_VOICE = _tts_voice()
         if await _ensure_tts(loop):
             _paused = False
             _audio_on = True
+            _broadcast(SEG_AUDIO, 'resume')
             _broadcast_audio_state()  # the icon appears
     elif payload == 'pause':
         _apply_pause()
@@ -817,40 +768,121 @@ def _split_segments(text, pending):
     return pairs, pending
 
 
-# The server -> lim event FIFO fd (lim.events, O_WRONLY): one byte per
+# The server -> lim event FIFO fd (lim.events): one byte per
 # turn-displayed reply (see _turn_displayed_notify).
 _events_fd = None
 
+# The turn-displayed handshake (the lim.events reply).  With client-side
+# playback "the whole turn has reached the page" is a browser-side fact:
+# the viewer sends "D<n>" (n = the SEG_TURN_ENDs it has seen) when the
+# n-th turn's last paragraph is displayed, and the server writes the
+# reply byte on that uplink.  _turn_count is the server's own SEG_TURN_END
+# count: each turn end is broadcast (in the hold drain) BEFORE its
+# SEG_NOTIFY is processed (in-order consumer, the notify rides the FIFO
+# behind the turn end), so the browser's n equals _turn_count by the
+# time the notify is processed -- the counts pair without any exchange.
+# Fail-opens keep the prompt live: a reply that lands before its notify
+# is saved and consumed by it (a hair's-race on the uplink), and a
+# closed gate or a missing browser needs no uplink at all (every
+# paragraph went out plain and is already on the page).
+_turn_count = 0          # SEG_TURN_END pairs processed (the n in "D<n>")
+_turn_broadcast = 0      # SEG_TURN_ENDs actually sent to a browser (lags
+                         # _turn_count by a turn end still held in the
+                         # hold -- an interrupted turn; the connect
+                         # replay's re-sync base, see websocket_handler)
+_displayed_pending = -1  # the turn whose last paragraph the browser is due
+                         # to report, or -1
+_displayed_early = -1    # a "D<n>" that arrived before its SEG_NOTIFY
+# Backstop for a browser that is connected but frozen (a background tab
+# the OS has stopped running): it can never report, so a one-shot timer
+# resolves the wait on its own (no polling -- the timer IS the trigger).
+# Seconds before the backstop fires (LIM_DISPLAYED_TIMEOUT lets a test
+# exercise it at seconds instead of minutes).
+DISPLAYED_TIMEOUT = int(os.environ.get('LIM_DISPLAYED_TIMEOUT', '120'))
+_displayed_timer = None  # the in-flight backstop task (cancelled on resolve)
 
-def _turn_displayed_notify():
-    """SEG_NOTIFY (from lim) dequeued: the request rides the main FIFO
-    behind the turn's last segment, and this consumer processes items in
-    order, so by now the whole turn has been released to the browser.
-    Write one byte on the event FIFO to wake lim's blocking read (which
-    defers the >>> prompt until the browser has the whole turn)."""
+
+def _write_displayed():
+    """One byte on lim.events: wake lim's blocking read (which defers the
+    >>> prompt).  A byte with no reader (lim gone) is EPIPE, swallowed;
+    a stale byte (a cancelled wait) is drained by lim's next wait.  Every
+    resolution of the wait funnels through here, so the backstop timer is
+    cancelled here too."""
+    global _displayed_timer
+    if _displayed_timer is not None:
+        _displayed_timer.cancel()
+        _displayed_timer = None
     if _events_fd is None:
         return
     try:
         os.write(_events_fd, b'D')
     except OSError:
-        pass  # lim is gone (no read end): nothing to notify
+        pass
+
+
+async def _displayed_timeout(turn):
+    """The backstop fires: the browser never reported, so resolve the wait
+    (fail open to the prompt) if this turn's is still the pending one."""
+    global _displayed_pending
+    await asyncio.sleep(DISPLAYED_TIMEOUT)
+    if _displayed_pending == turn:
+        _displayed_pending = -1
+        _write_displayed()
+
+
+def _turn_displayed_notify():
+    """SEG_NOTIFY (from lim) dequeued: the request rides the main FIFO
+    behind the turn's last segment.  The turn is not displayed until the
+    browser's queue drains (its playback pace), so the reply waits for
+    the browser's "D<n>" uplink -- unless a fail-open applies: the
+    uplink already outran this notify (the in-order processing makes the
+    pair unambiguous), the gate is closed (every paragraph went out
+    plain), or no browser is connected."""
+    global _displayed_pending, _displayed_early, _displayed_timer
+    if _displayed_early == _turn_count:
+        _displayed_early = -1
+        _write_displayed()
+    elif not clients or not _audio_on:
+        _write_displayed()
+    else:
+        _displayed_pending = _turn_count
+        # The browser may be connected but frozen (no uplink will ever
+        # come): the one-shot backstop resolves the wait on its own.
+        _displayed_timer = asyncio.ensure_future(
+            _displayed_timeout(_turn_count))
+
+
+def _on_browser_displayed(n):
+    """The browser's "D<n>" uplink (websocket_handler): the n-th turn's
+    last paragraph has reached its page.  Consume the matching pending
+    reply; an early arrival (its notify not yet dequeued) is saved for
+    it; a stale n (a lagging second tab, or a turn whose wait is gone)
+    is dropped -- it can never match a pending (the in-order consumer
+    processes each notify before the later turn's uplink can arrive)."""
+    global _displayed_pending, _displayed_early
+    if _displayed_pending == n:
+        _displayed_pending = -1
+        _write_displayed()
+    elif _displayed_pending < 0 and n == _turn_count:
+        _displayed_early = n
 
 
 async def _fifo_consumer(queue):
     """Single consumer of the FIFO stream: parses the SEG_* segments in
     order.  The SEG_AUDIO command is handled here (off fails open, see
-    the TTS note); a SEG_NOTIFY writes the turn-displayed event (the
-    whole turn is released by the time it is dequeued); every other
+    the TTS note); a SEG_NOTIFY arms the turn-displayed reply (the
+    browser's "D<n>" uplink writes the byte -- or a fail-open does);
+    every other
     segment is appended to the hold, and the release then drains it in
-    order -- non-LLM segments verbatim, LLM text paragraph-by-paragraph
-    with each paragraph spoken and released to the browser just before
-    its first playback starts, so the display runs on the same
-    paragraph as the audio.  A SEG_TURN_END or SEG_RELOAD ends a
-    preempted turn (the old turn's remainder was released verbatim,
-    unspoken; the new turn is spoken as usual).  A failure in one item
+    order -- non-LLM segments verbatim, LLM text paragraph-by-paragraph,
+    each paragraph synthesized and sent to the browser as a (PCM frame,
+    SEG_AUDIO_PARA) pair the browser displays in step with its own
+    playback.  A SEG_TURN_END or SEG_RELOAD ends a preempted turn (the
+    old turn's remainder was released verbatim, unspoken; the new turn
+    is sent as usual).  A failure in one item
     must not kill the loop: if the consumer dies the FIFO stops draining
     and lim's pipe_write back-pressures generation."""
-    global _pending_type, _preempt
+    global _pending_type, _preempt, _turn_count
     while True:
         text = await queue.get()
         if not text:
@@ -866,6 +898,8 @@ async def _fifo_consumer(queue):
                 elif seg_type == SEG_NOTIFY:
                     _turn_displayed_notify()
                 elif seg_type in (SEG_TURN_END, SEG_RELOAD):
+                    if seg_type == SEG_TURN_END:
+                        _turn_count += 1  # the n in the browser's "D<n>"
                     _preempt = False     # the new turn (or rebuild) begins
                     _hold_append(seg_type, payload)
                     await _release(queue)
@@ -1000,10 +1034,18 @@ async def websocket_handler(request):
         print(f"[WARNING] Rejected WebSocket connection with missing/invalid token from {request.remote}")
         return web.Response(status=403, text="Invalid or missing token")
 
+    global _displayed_pending
     ws = web.WebSocketResponse(heartbeat=10)  # Enable ping/pong every 10 seconds to prevent timeout
     await ws.prepare(request)
     clients.add(ws)
     _update_browser_ready()
+
+    # A late-joining browser cannot hold an in-flight turn's earlier
+    # paragraphs (they went out on the previous socket), so a display
+    # wait in flight resolves now (fail open to the prompt).
+    if _displayed_pending >= 0:
+        _displayed_pending = -1
+        _write_displayed()
 
     # Replay last speed message so late-connecting browsers see context info.
     if _last_speed[0]:
@@ -1013,24 +1055,40 @@ async def websocket_handler(request):
             pass
 
     # Replay the speaker-icon state (the server is persistent; a reload
-    # mid-session must restore the icon).
+    # mid-session must restore the icon).  The payload's turn count is
+    # _turn_broadcast, not _turn_count, and must be fresh (not
+    # _last_audio_state): this tab's uplink re-sync starts at the
+    # broadcast count, because a turn end still HELD in the hold
+    # (an interrupted turn) is broadcast after the connect and the tab
+    # must count it once, not twice.
     try:
-        await ws.send_str(SEG_AUDIO_STATE + _last_audio_state)
+        await ws.send_str(SEG_AUDIO_STATE + _state_payload(_audio_on,
+                                                           _turn_broadcast))
     except Exception:
         pass
 
     try:
-        # The browser is a pure display: it sends nothing (the old
-        # render-chunk uplink is gone).  The loop blocks until the
+        # The browser sends one message type: "D<n>" (the n-th turn's
+        # last paragraph has reached its page -- the turn-displayed
+        # uplink, _on_browser_displayed).  The loop blocks until the
         # connection closes, which drives the finally below.
-        async for _ in ws:
-            pass
+        async for msg in ws:
+            if msg.type == web.WSMsgType.TEXT and msg.data.startswith('D'):
+                try:
+                    _on_browser_displayed(int(msg.data[1:]))
+                except ValueError:
+                    pass  # malformed uplink: ignore it
     except Exception as e:
         print(f"[ERROR] WebSocket handler exception: {e}")
         raise
     finally:
         clients.discard(ws)
         _update_browser_ready()
+        # The last browser left while a display wait is in flight: no
+        # uplink will come (the fail-open resolves the prompt).
+        if _displayed_pending >= 0 and not clients:
+            _displayed_pending = -1
+            _write_displayed()
 
     return ws
 
@@ -1038,6 +1096,17 @@ async def status_handler(request):
     """HTTP endpoint to check if browser is connected (for main.cc to query)."""
     connected = len(clients) > 0
     return web.json_response({"connected": connected, "clients": len(clients)})
+
+
+async def audio_state_handler(request):
+    """HTTP endpoint exposing the audio state for debugging."""
+    return web.json_response({
+        "audio_on": _audio_on,
+        "tts_loaded": _tts is not None,
+        "turn_count": _turn_count,
+        "displayed_pending": _displayed_pending,
+        "displayed_early": _displayed_early,
+    })
 
 async def serve_viewer(request):
     """Serve viewer.html from the script directory.
@@ -1127,6 +1196,7 @@ async def main():
     app.router.add_get('/favicon.ico', serve_icon)
     app.router.add_static('/libs/', str(script_path.parent / 'libs'))
     app.router.add_get('/status', status_handler)
+    app.router.add_get('/audio_state', audio_state_handler)
     app.router.add_get('/ws', websocket_handler)
 
     runner = web.AppRunner(app)
