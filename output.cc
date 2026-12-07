@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cerrno>
+#include <chrono>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -110,16 +111,34 @@ void init_output_stream() {
   // The event FIFO (lim.events): opened non-blocking so startup never
   // waits for the server; leftover bytes (a previous lim's request, if
   // any survived) are dropped so a stale event can never satisfy a wait.
+  // The read end opens ENXIO while no writer holds the node, so a lim
+  // that starts before the server (the fresh-boot case: lim starts it on
+  // demand) fails here and retries lazily in wait_prompt_ready.
   g_events_path = LIM_CONFIG_DIR + "/lim.events";
   mkfifo(g_events_path.c_str(), 0660);
+  ensure_events_fd();
+
+  atexit(session_exit_signal);
+}
+
+// (Re)open the event FIFO read end.  A FIFO read end opens ENXIO while
+// no writer holds the node, so this fails while the server is down and
+// is retried on every wait: a lim that started before the server (the
+// fresh-boot case: lim starts the server on demand, after this ran once
+// at init) arms the prompt-deferral wait as soon as the server exists.
+// Leftover bytes are dropped (as at init) so a stale event can never
+// satisfy a wait; a byte written after the open but before the drop
+// would be a reply to a wait that cannot yet be pending (no notify has
+// been written), so the drop is safe.
+int ensure_events_fd() {
+  if (events_fd >= 0) return events_fd;
   events_fd = open(g_events_path.c_str(), O_RDONLY | O_NONBLOCK);
   if (events_fd >= 0) {
     fchmod(events_fd, 0660);
     char stale;
     while (read(events_fd, &stale, 1) > 0) { }
   }
-
-  atexit(session_exit_signal);
+  return events_fd;
 }
 
 static void ensure_pipe_open() {
@@ -270,8 +289,9 @@ void stream(const string& raw_token) {
   // HTML-escape <, >, & so they render as text in the browser (the
   // sentinel-based recursive escape contract, mirroring parsers.cc),
   // dropping any literal closing div tag so model text cannot close the
-  // output box.
-  string escaped = html_escape_sentinel(raw_token, true);
+  // output box.  fifo_safe first: model text carrying a wire prefix byte
+  // (\x01-\x09, a tab in particular) would split the server's stream.
+  string escaped = html_escape_sentinel(fifo_safe(raw_token), true);
 
   // Combine prefix + content into a single pipe_write to prevent the
   // Python FIFO reader from splitting them across separate WebSocket
@@ -283,7 +303,7 @@ void stream(const string& raw_token) {
 void stream_html(const string& html) {
   if (!should_output_to_browser()) return;
   string payload(1, SEG_HTML);
-  payload += html;
+  payload += fifo_safe(html);  // tool results / user text may carry tabs
   pipe_write(payload.c_str(), payload.length());
 }
 
@@ -296,7 +316,8 @@ void stream_speed(const string& speed_text) {
 
 void stream_think(const string& text) {
   if (!should_output_to_browser() || text.empty()) return;
-  string escaped = html_escape_sentinel(text, false);
+  // fifo_safe first: think content is where models emit tabs.
+  string escaped = html_escape_sentinel(fifo_safe(text), false);
   string payload(1, SEG_THINK);
   payload += escaped;
   pipe_write(payload.c_str(), payload.length());
@@ -309,8 +330,79 @@ void stream_audio(const string& state) {
   pipe_write(payload.c_str(), payload.length());
 }
 
+// The shared wait body of the prompt-deferral waits: drop interrupts that
+// arrived before the wait (their effects were already handled upstream --
+// e.g. the generation-stop path -- or reset by the next turn), then poll
+// the event FIFO and the interrupt pipe until a reply byte, an interrupt,
+// EOF, or the local budget, and resolve: true when the interrupt pipe woke
+// us (the wait was cancelled before the display caught up), false on a
+// reply (it caught up), EOF/hangup (the server is gone), or budget expiry
+// (fail open to the prompt).  The wait is woken only by a real event --
+// the server's reply byte (the turn is displayed), a byte on the interrupt
+// pipe (Ctrl+C / SIGTERM: the handler wrote it, possibly on a worker
+// thread), or EOF/hangup (the server is gone -- fail open to the prompt).
+// It is locally bounded (LIM_DISPLAYED_TIMEOUT, the same 120 s as the
+// server's backstop -- the server may run with a different value, so read
+// lim's own environment): a wedged server or browser path must never hold
+// the prompt for good, so poll in cycles with the remaining budget as the
+// timeout and fail open on expiry.  EINTR from an unrelated signal (e.g.
+// SIGCHLD) is not an event: re-block with the remaining budget, unless its
+// handler already asked for the prompt.
+static bool poll_prompt_ready() {
+  char c;
+
+  // Drop interrupts that arrived before the wait (their effects were
+  // already handled upstream -- e.g. the generation-stop path -- or
+  // reset by the next turn).
+  while (read(g_interrupt_pipe[0], &c, 1) > 0) { }
+
+  static const int displayed_timeout_sec = [] {
+    const char* env = getenv("LIM_DISPLAYED_TIMEOUT");
+    if (env == nullptr || *env == '\0') return 120;
+    const int v = atoi(env);
+    return (v >= 1) ? v : 120;
+  }();
+  using clock = std::chrono::steady_clock;
+  const auto deadline =
+      clock::now() + std::chrono::seconds(displayed_timeout_sec);
+  pollfd pfds[2];
+  pfds[0].fd = events_fd;
+  pfds[0].events = POLLIN;
+  pfds[1].fd = g_interrupt_pipe[0];
+  pfds[1].events = POLLIN;
+  const int nfds = (g_interrupt_pipe[0] >= 0) ? 2 : 1;
+  int r;
+  while (true) {
+    const auto now = clock::now();
+    if (now >= deadline) return false;  // budget expired: fail open
+    const int ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - now).count();
+    r = poll(pfds, nfds, ms);
+    if (r < 0) {
+      if (errno != EINTR) return false;  // real error: fail open to the prompt
+      // EINTR with a latched interrupt: the wait was cancelled by it.
+      if (stop_generation != 0 || g_quit_requested != 0) return true;
+      continue;  // an unrelated signal: re-block, budget intact
+    }
+    if (r > 0) break;  // an event; r == 0 is the budget -- expiry above
+  }
+  // True when the interrupt pipe woke us (Ctrl+C / SIGTERM during the
+  // wait): the server's reply, had it come, would have landed first in
+  // the same poll, so an interrupt wake means the wait was cancelled
+  // before the turn was fully released.
+  const bool interrupted =
+      (nfds == 2) && (pfds[1].revents & POLLIN);
+  if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+    ssize_t n = read(events_fd, &c, 1);
+    if (n <= 0) return interrupted;  // EOF (or error): the server is gone
+  }
+  // Interrupt pipe: drain so a stale byte cannot satisfy a later wait.
+  while (read(g_interrupt_pipe[0], &c, 1) > 0) { }
+  return interrupted;
+}
+
 bool wait_prompt_ready() {
-  if (!should_output_to_browser() || events_fd < 0) return false;
+  if (!should_output_to_browser() || ensure_events_fd() < 0) return false;
 
   char c;
 
@@ -330,44 +422,30 @@ bool wait_prompt_ready() {
   const char notify = SEG_TURN_NOTIFY;
   pipe_write(&notify, 1);
 
-  // Drop interrupts that arrived before the wait (their effects were
-  // already handled upstream -- e.g. the generation-stop path -- or
-  // reset by the next turn).
-  while (read(g_interrupt_pipe[0], &c, 1) > 0) { }
+  return poll_prompt_ready();
+}
 
-  // One blocking poll, no timeout: the wait is woken only by a real
-  // event -- the server's reply byte (the turn is displayed), a byte on
-  // the interrupt pipe (Ctrl+C / SIGTERM: the handler wrote it, possibly
-  // on a worker thread), or EOF/hangup (the server is gone -- fail open
-  // to the prompt).  EINTR from an unrelated signal (e.g. SIGCHLD) is
-  // not an event: re-block, unless its handler already asked for the
-  // prompt.
-  pollfd pfds[2];
-  pfds[0].fd = events_fd;
-  pfds[0].events = POLLIN;
-  pfds[1].fd = g_interrupt_pipe[0];
-  pfds[1].events = POLLIN;
-  const int nfds = (g_interrupt_pipe[0] >= 0) ? 2 : 1;
-  int r;
-  do {
-    r = poll(pfds, nfds, -1);
-  } while (r < 0 && errno == EINTR && !stop_generation && !g_quit_requested);
-  // True when the interrupt pipe woke us (Ctrl+C / SIGTERM during the
-  // wait): the server's reply, had it come, would have landed first in
-  // the same poll, so an interrupt wake means the wait was cancelled
-  // before the turn was fully released.
-  const bool interrupted =
-      (nfds == 2) && (pfds[1].revents & POLLIN);
-  if (r < 0) {
-    if (errno != EINTR) return false;  // real error: fail open to the prompt
-    // EINTR with a latched interrupt: the wait was cancelled by it.
-    return stop_generation != 0 || g_quit_requested != 0;
-  }
-  if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-    ssize_t n = read(events_fd, &c, 1);
-    if (n <= 0) return interrupted;  // EOF (or error): the server is gone
-  }
-  // Interrupt pipe: drain so a stale byte cannot satisfy a later wait.
-  while (read(g_interrupt_pipe[0], &c, 1) > 0) { }
-  return interrupted;
+bool wait_prompt_inflight() {
+  if (!should_output_to_browser() || ensure_events_fd() < 0) return false;
+
+  char c;
+
+  // The request is already in flight: the wait cancelled by Ctrl+C left
+  // its SEG_TURN_NOTIFY in the main FIFO behind the held remainder, and
+  // the server answers it when the re-spoken remainder reaches the
+  // browser.  A second request would re-arm the server's turn pairing
+  // after it has resolved (the browser reports a turn once), leaving a
+  // stale backstop reply that could wake a later wait early -- the same
+  // desync, deferred.  The drain is NOT a resolution check: after a
+  // muted turn the only byte that can be here is the pause's own stale
+  // resolution (a genuine display reply cannot be in flight -- the gate
+  // was closed, so the browser could not have displayed the held
+  // remainder); it is dropped so it cannot satisfy the poll below,
+  // which then waits for the server's re-armed reply (the resume
+  // re-arms the turn's display wait, written when the re-spoken
+  // remainder's last paragraph reaches the browser -- the server's
+  // backstop bounds it).
+  while (read(events_fd, &c, 1) > 0) { }
+
+  return poll_prompt_ready();
 }

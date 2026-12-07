@@ -323,15 +323,17 @@ private:
   string cd_path_;
   bool restore_checkpoints_ = false;  // /load <path> --checkpoints
   bool audio_on_ = false;  // /audio <on|off>
-  // Temporary mute: an interrupted audio turn paused the server's
+  // Temporary mute: a Ctrl+C during the audio paused the server's
   // speech (audio_on_ stays true; the unspoken remainder is held); the
-  // next generate_response reopens it before its text -- a /continue
-  // sends "resume" so the held remainder is spoken first, a fresh
-  // prompt sends "on" so it is released unspoken.
+  // next generate_response reopens it before its text (a /continue that
+  // resumes a generation sends "resume" so the held remainder is spoken
+  // first, a fresh prompt sends "on" so it is released unspoken), or a
+  // /continue with nothing to resume reopens it at the prompt.
   bool audio_suppressed_ = false;
-  // Set by /continue over a muted turn: the next generate_response
-  // sends the server "resume" (speak the held remainder) instead of
-  // "on" (release it unspoken).  Consumed by that generate_response.
+  // Set by /continue over a muted turn that resumes a generation: the
+  // next generate_response sends the server "resume" (speak the held
+  // remainder) instead of "on" (release it unspoken).  A /continue with
+  // nothing to resume reopens the speech itself and does not set this.
   bool audio_resume_ = false;
   // Track if the previous turn was a manual save, so /quit can skip redundant auto-save
   bool prev_was_save_ = false;
@@ -344,6 +346,12 @@ private:
   bool assistant_logged_this_turn_ = false;
   // Last non-empty user input, used as checkpoint label for tool-call turns
   string last_user_input_;
+  // Latched 90% crossing waiting for its checkpoint: set when a
+  // ctx_limit_interrupt return ends the turn by handing off to a tool call
+  // (auto-continue), which bypasses the checkpoint block for that return.
+  // The /continue cp is pushed at the turn-end prompt return instead.
+  // Cleared by a new prompt (feed) and by /clear.
+  bool ctx_limit_latch_ = false;
 
   // Context position at the last check of the generation loop's 90% test
   // (the "old" side of the crossing test).  Session-owned so it survives
@@ -1043,6 +1051,7 @@ private:
     state_.thinking_block_open = false;
     state_.interrupted_checkpoint_idx = -1;
     state_.rs_checkpoint_saved_this_turn = false;
+    ctx_limit_latch_ = false;  // a /clear abandons a pending 90% crossing cp
   }
 
   // Clear the per-turn failure latches: they are only meaningful within one
@@ -1065,6 +1074,12 @@ private:
   bool feed_new_user_turn(const string& input);
   bool feed_user_message(const string& input);
   TokenGenerator::Result generate_response(bool is_correction_gen = false);
+  // The automatic interrupt mute: pause the server's speech (audio_on_
+  // stays true; the unspoken remainder is held server-side), so a
+  // /continue can re-speak it (a generation resume) or reopen the
+  // speech at the prompt (nothing to resume); a fresh prompt or an
+  // explicit /audio releases it unspoken instead.
+  void temp_mute_audio();
   bool process_tool_call();
   // One-shot tool-call correction cycle (step 8b).  Returns true only
   // when a handoff auto-continues the turn (the main loop keeps
@@ -1072,6 +1087,12 @@ private:
   // false, so the turn falls through to the prompt-return block.
   bool handle_tool_correction();
   bool handle_reincarnate_completion();
+  // Push a prompt checkpoint at n_past with the given label and do the
+  // per-turn recurrent (R/S) slot bookkeeping (the three-way
+  // tool_correction_checkpoint_idx / rs_checkpoint_saved_this_turn logic),
+  // keeping the live R/S stack at exactly one slot per prompt_checkpoint.
+  // Shared by the end-of-turn checkpoint and the latched 90% crossing.
+  void push_turn_checkpoint(int n_past, const string& label);
 
   // Consolidated /load restore: fast path (V1 cache) + pre-turn canary +
   // bounded retry + slow re-decode fallback + common tail (git check,
@@ -1549,6 +1570,16 @@ bool ChatSession::feed_user_message(const string& input) {
   return feed_new_user_turn(input);
 }
 
+// The automatic interrupt mute (see the declaration): the server keeps
+// the unspoken remainder held.  No console message: this is the
+// automatic interrupt mute, not an /audio command (the log entry stays
+// for the record).
+void ChatSession::temp_mute_audio() {
+  stream_audio("pause");
+  log_entry("SYSTEM", "Audio output off");
+  audio_suppressed_ = true;
+}
+
 // --- generate_response: invoke TokenGenerator and update state ---
 TokenGenerator::Result ChatSession::generate_response(bool is_correction_gen) {
   // The interrupted turn's temporary mute (audio_suppressed_): reopen
@@ -1730,20 +1761,14 @@ TokenGenerator::Result ChatSession::generate_response(bool is_correction_gen) {
     // The temporary mute (audio_on_ stays true; the server KEEPS the
     // unspoken remainder): the paragraph-boundary scan finds the "pause"
     // while the speech is running and stops it at the boundary.  The
-    // next generate_response reopens the gate: a /continue resumes the
-    // speech (the held remainder is spoken first, then the new text); a
-    // fresh prompt releases the remainder unspoken and speaks the new
-    // turn.
-    auto temp_mute = [this] {
-      stream_audio("pause");
-      // No console message: this is the automatic interrupt mute, not an
-      // /audio command (the log entry stays for the record).
-      log_entry("SYSTEM", "Audio output off");
-      audio_suppressed_ = true;
-    };
+    // next generate_response reopens the gate: a /continue that resumes
+    // a generation speaks the held remainder first, then the resumed
+    // text; a /continue with nothing to resume reopens the speech at
+    // the prompt; a fresh prompt releases the remainder unspoken and
+    // speaks the new turn.
     if (audio_on_ && gen_result_.was_interrupted) {
       // Interrupted turn: mute the server's speech.
-      temp_mute();
+      temp_mute_audio();
     }
     pipe_write(&SEG_TURN_END, 1);
     if (audio_on_ && !gen_result_.was_interrupted) {
@@ -1755,7 +1780,7 @@ TokenGenerator::Result ChatSession::generate_response(bool is_correction_gen) {
       // Ctrl+C that cancels the wait mutes the audio tail the same way
       // (the prompt lands immediately either way).
       if (wait_prompt_ready()) {
-        temp_mute();
+        temp_mute_audio();
       }
     }
   }
@@ -2258,6 +2283,36 @@ bool ChatSession::handle_reincarnate_completion() {
   return true; // continue outer loop
 }
 
+// --- push_turn_checkpoint: push a prompt checkpoint + its R/S slot ---
+void ChatSession::push_turn_checkpoint(int n_past, const string& label) {
+  state_.prompt_checkpoints.push_back({n_past, label});
+
+  // Overwrite the tool-correction checkpoint with the post-generation
+  // undo checkpoint in place, keeping the stack at exactly one entry
+  // per prompt_checkpoint.  No pop needed -- same slot is reused.
+  llama_memory_t mem = llama_get_memory(ctx_);
+  if (state_.tool_correction_checkpoint_idx >= 0 &&
+      state_.rs_checkpoint_saved_this_turn) {
+    // Tool calls occurred this turn AND the slot was actually
+    // pushed (lockstep FUNC_START): overwrite it in place with
+    // the final state after all tool executions.
+    llama_memory_rs_checkpoint_overwrite(mem, 0,
+                                         (uint32_t)state_.tool_correction_checkpoint_idx);
+    state_.tool_correction_checkpoint_idx = -1;
+    state_.rs_checkpoint_saved_this_turn = false;
+  } else if (state_.tool_correction_checkpoint_idx >= 0) {
+    // Tool calls occurred but the slot was never pushed (all
+    // FUNC_STARTs were non-lockstep): push a fresh checkpoint so
+    // the "one entry per prompt_checkpoint" invariant holds.
+    llama_memory_rs_checkpoint_save(mem, 0);
+    state_.tool_correction_checkpoint_idx = -1;
+    state_.rs_checkpoint_saved_this_turn = false;
+  } else {
+    // No tool calls this turn: push a fresh undo checkpoint.
+    llama_memory_rs_checkpoint_save(mem, 0);
+  }
+}
+
 // Helper: format a save diagnostic with proper pluralization.
 static string save_diag(size_t n_checkpoints, size_t n_tokens) {
   return to_string(n_checkpoints) + " checkpoint" + (n_checkpoints != 1 ? "s" : "")
@@ -2431,10 +2486,10 @@ void ChatSession::replay_browser_transcript() {
     const char soh = 0x01;
     pipe_write(&soh, 1);
   }
-  // Emulate the "/audio off, /load, /audio on" ritual automatically: mute for
-  // the duration of the replay so the rebuilt transcript is rendered, not
-  // spoken (the viewer's render-chunk uplink follows the broadcast audio
-  // state), then restore the user's audio setting when the replay is done.
+  // Emulate the "/audio off, /load, /audio on" ritual automatically: the off
+  // closes the server's speech gate before the replay, so the rebuilt
+  // transcript goes out as plain text and is rendered, not spoken; the
+  // final command restores the user's audio setting when the replay is done.
   stream_audio("off");
 
   // Walk the conversation block by block.  prev_assistant holds the previous
@@ -3282,6 +3337,13 @@ bool ChatSession::run() {
       // with the regular save file that /quit or /exit will overwrite.
       autosave_before_clear();
       clear_session(history_file, "Context Cleared Successfully");
+      // The flush stops the in-flight speech (the browser's queue and the
+      // server's unspoken hold are released as plain text) and leaves the
+      // gate open: the held remainder is gone, so the interrupted-turn
+      // suppression (and any stale resume flag) is resolved.
+      audio_suppressed_ = false;
+      audio_resume_ = false;
+      stream_audio("flush");
       continue;
     }
 
@@ -3876,11 +3938,13 @@ bool ChatSession::run() {
     }
 
     if (last_cmd_ == Command::CONTINUE) {
-      // Resuming a muted (interrupted) turn: the next generate_response
-      // sends the server "resume" so the held unspoken remainder is
-      // spoken before the new text (audio_on_ && audio_suppressed_ is
-      // only true right after such an interrupt; an explicit /audio or
-      // /load re-sync has already cleared the suppression).
+      // A muted (interrupted) turn that still resumes a generation: the
+      // next generate_response sends the server "resume" so the held
+      // unspoken remainder is spoken before the resumed text (audio_on_
+      // && audio_suppressed_ is only true right after such an interrupt;
+      // an explicit /audio or /load re-sync has already cleared the
+      // suppression).  With nothing to resume the audio branch below
+      // reopens the speech at the prompt instead.
       if (audio_on_ && audio_suppressed_) audio_resume_ = true;
       if (state_.tool_interrupt_pending) {
         state_.prev_was_interrupted = false;
@@ -3892,29 +3956,36 @@ bool ChatSession::run() {
         diag("Resuming generation...", "\033[1;33m");
         state_.auto_continue = true;
         user_input = "";
-      } else if (state_.first_turn_done) {
-        // Mid-turn position (only reachable after /undo to a mid-turn
-        // checkpoint): no live interrupt to resume -- no-op silently.
-        // The turn will be closed by the next real user prompt.
-        if (position_ends_mid_turn()) continue;
-        // Not interrupted, but user wants to keep the model going.
-        // After a normal EOG the batch is empty (EOG token wasn't added),
-        // so we need to feed an assistant prefill for the LLM to sample from.
-        diag("Continuing generation...", "\033[1;33m");
-        state_.auto_continue = true;
-        // Feed a minimal assistant prefill so the batch isn't empty.
-        vector<llama_token> ass_prefill = common_tokenize(ctx_, g_model_tokens.assistant_turn_start.text, false, true);
-        if (!ass_prefill.empty() && n_past_ + (int)ass_prefill.size() < (int)cparams_.n_ctx) {
-          feed_tokens_impl(ass_prefill);
-          // Keep the canonical conversation text (benchmark modes 1/2)
-          // in lockstep with the fed prefill.
-          if (!state_.conversation_text.empty()) {
-            state_.conversation_text += g_model_tokens.assistant_turn_start.text;
-          }
+      } else if (audio_on_ && audio_suppressed_) {
+        // Nothing to resume, but the speech is muted (a Ctrl+C during the
+        // audio): reopen it now -- the browser re-speaks the held tail.
+        // Transparent to the LLM: asking the model to keep going is a
+        // real user turn (type "continue"), not a /continue.
+        audio_suppressed_ = false;
+        audio_resume_ = false;
+        stream_audio("resume");
+        log_entry("SYSTEM", "Audio output on");
+        diag("Audio resumed", "\033[1;32m");
+        // Keep the terminal in step with the reopened speech: the
+        // cancelled wait's turn-notify is still in flight behind the
+        // held tail, so the server answers it when the re-spoken tail
+        // reaches the browser -- defer the prompt on that reply, as a
+        // completed turn does (a Ctrl+C cancels the wait and re-mutes;
+        // the next /continue reopens again).  A reply that already
+        // landed (the tail was fully displayed before the mute) needs
+        // no wait: the prompt lands and the <=1-min audio tail plays
+        // out after it.
+        if (wait_prompt_inflight()) {
+          temp_mute_audio();
         }
-        user_input = "";
+        continue;
       } else {
-        // No turns have happened yet -- nothing to resume. Return silently to prompt.
+        // Nothing to resume: the previous turn completed (or no turn
+        // happened, or a mid-turn position after /undo).  Return silently
+        // to the prompt -- /continue resumes a live interruption only; a
+        // continuation is a real user turn (type "continue"), and an
+        // assistant prefill would let the model self-confirm a pending
+        // question (e.g. "shall I commit?").
         continue;
       }
     }
@@ -3962,6 +4033,9 @@ bool ChatSession::run() {
       // feed prepends the turn close and the checkpoint stands at the
       // interrupt position (a legitimate mid-turn undo target).
       state_.interrupted_checkpoint_idx = -1;
+      // A new prompt abandons a pending latched 90% crossing: its
+      // /continue cp is dropped (the turn it belongs to is over).
+      ctx_limit_latch_ = false;
 
       // Chatbot mode: re-decode full history each turn for comparison
       if (chatbot_mode == 1 && !state_.all_context_tokens.empty()) {
@@ -4286,6 +4360,16 @@ bool ChatSession::run() {
 
     // 8. Process tool call
     if (process_tool_call()) {
+      // A 90% crossing return (ctx_limit_interrupt) that also completed a
+      // tool call: the tool handoff auto-continued the turn (process_tool_call
+      // returned true), so the checkpoint block below is bypassed for this
+      // return and the turn does not end here.  Latch the crossing so its
+      // /continue cp is pushed at the turn-end prompt return instead (top of
+      // the checkpoint block); a new prompt or /clear abandons it.  A
+      // non-crossing tool handoff has nothing to latch; a crossing whose tool
+      // handoff does NOT auto-continue (ejection) falls through to the
+      // checkpoint block in this iteration, where the gate handles it.
+      if (gen_result.was_interrupted && gen_result.ctx_limit_interrupt) ctx_limit_latch_ = true;
       continue;
     }
 
@@ -4342,55 +4426,66 @@ bool ChatSession::run() {
 
     // Record checkpoint at every prompt return for partial restore.
     // Only save once per user turn -- clear last_user_input_ after use so that
-    // subsequent tool-call iterations within the same turn don't create duplicates.
-    if (!last_user_input_.empty()) {
-      state_.prompt_checkpoints.push_back({n_past_, last_user_input_});
+    // subsequent tool-call iterations within the same turn don't create
+    // duplicates.  The 90% context force-end (ctx_limit_interrupt) pushes its
+    // crossing checkpoint even when last_user_input_ is empty: the turn may
+    // have already spent its first prompt return (an earlier interrupt +
+    // /continue), and the crossing must still get a PERMANENT /undo
+    // checkpoint and the seamless auto-resume; dropping to the prompt there
+    // (the old behavior) lost both, and the resumed generation's warn-only
+    // check (the crossing already consumed) could never make up the
+    // checkpoint.  A crossing return that also completed a tool call is
+    // latched instead (step 8 bypasses this block for the auto-continue)
+    // and its /continue cp is pushed here at the turn-end prompt return.
+    const bool ctx_limit = gen_result.was_interrupted &&
+                           gen_result.ctx_limit_interrupt;
+    // Latched 90% crossing: the crossing return also completed a tool call
+    // whose handoff auto-continued the turn (step 8), so this checkpoint
+    // block was bypassed for that return and the latch was set instead of
+    // pushing.  Now the turn has ended with a real prompt return
+    // (!auto_continue): push the PERMANENT /continue cp at the current
+    // position.  A new prompt (feed) or /clear clears the latch first, so it
+    // is only consumed when the crossing turn actually ends.  When
+    // last_user_input_ is also non-empty -- the common case, since the latch
+    // is set mid-turn after the prompt was fed -- the gate below additionally
+    // pushes this turn's prompt-labelled cp at the same position; the
+    // double-push is harmless: every cp keeps the one-entry-per-
+    // prompt_checkpoint invariant.
+    if (ctx_limit_latch_ && !state_.auto_continue) {
+      push_turn_checkpoint(n_past_, CTX_LIMIT_TURN_END_LABEL);
+      ctx_limit_latch_ = false;
+    }
+    if (!last_user_input_.empty() || (ctx_limit && !state_.auto_continue)) {
+      push_turn_checkpoint(n_past_,
+                           ctx_limit ? CTX_LIMIT_TURN_END_LABEL : last_user_input_);
 
-      // Overwrite the tool-correction checkpoint with the post-generation
-      // undo checkpoint in place, keeping the stack at exactly one entry
-      // per prompt_checkpoint.  No pop needed -- same slot is reused.
-      llama_memory_t mem = llama_get_memory(ctx_);
-      if (state_.tool_correction_checkpoint_idx >= 0 &&
-          state_.rs_checkpoint_saved_this_turn) {
-        // Tool calls occurred this turn AND the slot was actually
-        // pushed (lockstep FUNC_START): overwrite it in place with
-        // the final state after all tool executions.
-        llama_memory_rs_checkpoint_overwrite(mem, 0,
-                                             (uint32_t)state_.tool_correction_checkpoint_idx);
-        state_.tool_correction_checkpoint_idx = -1;
-        state_.rs_checkpoint_saved_this_turn = false;
-      } else if (state_.tool_correction_checkpoint_idx >= 0) {
-        // Tool calls occurred but the slot was never pushed (all
-        // FUNC_STARTs were non-lockstep): push a fresh checkpoint so
-        // the "one entry per prompt_checkpoint" invariant holds.
-        llama_memory_rs_checkpoint_save(mem, 0);
-        state_.tool_correction_checkpoint_idx = -1;
-        state_.rs_checkpoint_saved_this_turn = false;
-      } else {
-        // No tool calls this turn: push a fresh undo checkpoint.
-        llama_memory_rs_checkpoint_save(mem, 0);
-      }
-
-      if (gen_result.was_interrupted && gen_result.ctx_limit_interrupt) {
+      if (ctx_limit) {
         // 90% context housekeeping: the checkpoint just pushed is
         // PERMANENT (not provisional) -- a /undo target at the 90%
-        // crossing position -- and is relabeled with the "/continue"
-        // placeholder.  last_user_input_ keeps this turn's prompt so
-        // the resumed turn's real turn-end checkpoint is labeled with
-        // it.  Auto-resume without dropping to the prompt: the batch
-        // still holds the last row's logits, so the next
-        // generate_response() picks up exactly where this one paused
-        // (as with Ctrl-C + /continue) and the LLM never sees the
-        // break.  prev_was_interrupted is left true so that if the
-        // auto-resume fails (context exhaustion, tripwire budget
-        // exhausted) and the user gets the prompt, /continue can
-        // resume the turn; it is cleared by the normal EOG completion
-        // in generate_response() when the auto-resume succeeds.  The
-        // "/continue" label appears in the /undo list from the
-        // checkpoint itself; after an /undo,
+        // crossing position -- labeled with the "/continue" placeholder.
+        // The gate is entered here either because last_user_input_ is
+        // non-empty (a fresh-prompt turn crossing in-gate) or because
+        // ctx_limit && !auto_continue (a mid-turn crossing whose turn
+        // already spent its prompt return on an earlier interrupt +
+        // /continue, so last_user_input_ is EMPTY -- the case that used
+        // to silently drop the checkpoint and the auto-resume).
+        // last_user_input_ keeps this turn's prompt when present, so the
+        // resumed turn's real turn-end checkpoint is labeled with it.
+        // Auto-resume without dropping to the prompt: the batch still holds the
+        // last row's logits, so the next generate_response() picks up
+        // exactly where this one paused (as with Ctrl-C + /continue)
+        // and the LLM never sees the break.  prev_was_interrupted is
+        // left true so that if the auto-resume fails (context
+        // exhaustion, tripwire budget exhausted) and the user gets the
+        // prompt, /continue can resume the turn; it is cleared by the
+        // normal EOG completion in generate_response() when the
+        // auto-resume succeeds.  The "/continue" label appears in the
+        // /undo list from the checkpoint itself; after an /undo,
         // repopulate_history() re-adds checkpoint prompts (including
-        // "/continue") to readline history in checkpoint order.
-        state_.prompt_checkpoints.back().prompt = CTX_LIMIT_TURN_END_LABEL;
+        // "/continue") to readline history in checkpoint order.  The
+        // crossing checkpoint is never marked provisional, so the
+        // turn-end move below (an earlier interrupt's provisional
+        // checkpoint) can only overwrite its own older slot.
         state_.auto_continue = true;
       } else {
         // An interrupted return leaves the context mid-turn: the checkpoint

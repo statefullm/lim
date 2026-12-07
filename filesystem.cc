@@ -816,6 +816,8 @@ void log_tool_diagnostic(const string& message, bool debugOnly /* = false */,
 
   string final_message = tag.empty() ? message : tag + " " + message;
   final_message = terminal_safe(final_message);  // issue 9: strip terminal control chars
+  final_message = fifo_safe(final_message);  // tabs survive terminal_safe but
+  // would split the server's stream (this path writes SEG_HTML directly)
 
   if (!debugOnly || is_debug) {
     // Write to chat_log
@@ -850,6 +852,8 @@ void log_diagnostic(const string& message, bool logOnly /* = false */, bool debu
   // Prepend tag if provided
   string final_message = tag.empty() ? message : tag + " " + message;
   final_message = terminal_safe(final_message);  // issue 9: strip terminal control chars
+  // (the browser path below goes through stream_html, which applies
+  // fifo_safe to the content)
 
   if (!logOnly) {
     if (!debugOnly || is_debug) {

@@ -46,21 +46,51 @@
         /*  prompt, so the terminal and the page never fall out of step.     */
         /* ------------------------------------------------------------------ */
         const AUDIO_MIN_GAP = 0.5;  // seconds between paragraphs
+        // Backlog bounds: NON-held queued playback over
+        // AUDIO_QUEUE_MAX_SEC is released as plain text (a long LLM turn
+        // must not pile up a multi-hour audio backlog the page chases
+        // for minutes); the interrupted-turn hold (the queue at a pause,
+        // re-spoken on the resume) is exempt -- it is the user's
+        // deliberate hold, not a runaway LLM; the owed "D<n>" (the prompt
+        // wait) is also sent once the owed turn's remaining playback is
+        // at most D_WAIT_MAX_SEC (the short tail plays out after the
+        // prompt returns).
+        const AUDIO_QUEUE_MAX_SEC = 180;
+        const D_WAIT_MAX_SEC = 60;
         let audioCtx = null;        // AudioContext (lazy).  Its live state
                                     // is the unlock: some hosts (embedded
                                     // editors) start it running, the rest
                                     // start it suspended until a gesture
                                     // resumes it.
-        let audioQueue = [];        // {text, buffer, shown, replay}: text is
+        let audioQueue = [];        // {text, buffer, shown, turn}: text is
                                     // the escaped SEG_LLM_TEXT payload, shown
-                                    // at the paragraph's audio start
+                                    // at the paragraph's audio start; turn is
+                                    // the SEG_TURN_ENDs seen at queue time
+                                    // (the paragraph's own turn minus one --
+                                    // its items precede their turn end on the
+                                    // wire)
         let audioPlaying = null;    // the in-flight AudioBufferSourceNode
+        let liveSource = null;      // the live node: at most one source may
+                                    // sound at a time (a pause/flush whose
+                                    // stop() silently failed would otherwise
+                                    // keep playing under the replayed
+                                    // paragraph -- two offset voices)
+        let dyingSource = null;     // the last stopped source, kept so a
+                                    // failed stop() is retried before the
+                                    // next source starts (a repeat stop is
+                                    // a no-op)
         let audioCurrent = null;    // the in-flight paragraph (not in queue)
         let audioCurrentTimer = null;
         let audioNextStart = 0;     // ctx time: when the previous audio ends
         let audioPaused = false;    // the interrupted-turn hold (SEG_AUDIO pause)
-        let audioTurnEnded = false; // a turn ended with a non-empty queue:
-                                    // send "D<n>" when the last paragraph shows
+        let audioHeldCount = 0;     // queue items exempt from the backlog
+                                    // drop: the interrupted-turn hold (the
+                                    // whole queue at the pause) -- the
+                                    // resume re-speaks it, it is not
+                                    // backlog to release as text
+        let audioDisplayTurn = -1;  // the turn whose last paragraph is still
+                                    // to reach the page: D<audioDisplayTurn>
+                                    // is owed (turnDisplayedDue: when it is due)
         let audioTurnCount = 0;     // SEG_TURN_ENDs seen (the n in "D<n>")
         let pendingAudioPcm = null; // the binary frame awaiting its SEG_AUDIO_PARA
         let audioHintShown = false; // the one-time "click to enable" status hint
@@ -71,6 +101,62 @@
         function audioGateOn() {
             return (audioState === 'on') &&
                    audioCtx !== null && audioCtx.state === 'running';
+        }
+
+        // Stop the live source (if any), remembering it for a retry
+        // before the next source starts: a stop() that silently failed
+        // is the double-voice desync (the stopped source keeps playing
+        // under the replayed paragraph).
+        function killLiveSource() {
+            if (liveSource) {
+                liveSource.onended = null;
+                try { liveSource.stop(); } catch (e) { }
+                dyingSource = liveSource;
+                liveSource = null;
+            }
+        }
+
+        // Before starting a source: kill a desynced live one and retry
+        // the last stopped one (a repeat stop is a no-op; a first stop
+        // that did not take is caught).
+        function reapStaleSources() {
+            if (liveSource) {
+                console.warn('[ws] audio: desynced live source at schedule ' +
+                             'time (killed it)');
+                liveSource.onended = null;
+                try { liveSource.stop(); } catch (e) { }
+                liveSource = null;
+            }
+            if (dyingSource) {
+                try { dyingSource.stop(); } catch (e) { }
+                dyingSource = null;
+            }
+        }
+
+        function queueDuration() {
+            let d = 0;
+            for (const item of audioQueue) if (item.buffer) d += item.buffer.duration;
+            return d;
+        }
+
+        // The owed "D<n>" (the n-th turn's last paragraph has reached the
+        // page) is due when nothing of the owed turn is still queued.  Its
+        // paragraphs were queued BEFORE their own turn end, so they carry
+        // tag n-1 (the SEG_TURN_ENDs seen at queue time -- one less than
+        // n); a /continue resume drains across the turn end, so items of
+        // the resumed (newer) turn -- tags >= n -- may also be queued and
+        // never block it.  A queued remainder of the owed turn defers the
+        // D until the whole queue drains within D_WAIT_MAX_SEC (the tail
+        // plays out after the prompt) or is displayed; the owed turn is
+        // always the newest, so its remainder is the whole queue minus
+        // the newer turn's items.
+        function turnDisplayedDue() {
+            if (audioDisplayTurn < 0) return false;
+            for (const item of audioQueue) {
+                if (item.turn === audioDisplayTurn - 1)
+                    return queueDuration() <= D_WAIT_MAX_SEC;
+            }
+            return true;
         }
 
         function ensureAudioCtx() {
@@ -129,11 +215,14 @@
             render(wasAtBottom);
         }
 
-        // The uplink: the n-th turn's last paragraph has reached the page.
-        function sendTurnDisplayed() {
-            audioTurnEnded = false;
+        // The uplink: the n-th turn's last paragraph has reached the page
+        // (or its remaining playback is within D_WAIT_MAX_SEC).  Per-turn,
+        // so a later turn's queued audio never extends an earlier turn's
+        // prompt wait.
+        function sendTurnDisplayed(n) {
+            if (n === audioDisplayTurn) audioDisplayTurn = -1;
             if (wsConn && wsConn.readyState === 1) {
-                wsConn.send('D' + audioTurnCount);
+                wsConn.send('D' + n);
             }
         }
 
@@ -148,38 +237,72 @@
             const delayMs = Math.max(0, (start - ctx.currentTime) * 1000 - 50);
             audioCurrentTimer = setTimeout(function () {
                 audioCurrentTimer = null;
-                if (!item.replay) {
-                    displayParagraph(item.text);
-                    // The turn may have ended while this paragraph was
-                    // queued: its turn-end sweep already ran, and a final
-                    // paragraph without a trailing blank line stays
-                    // uncommitted in raw mode (its trailing newline could
-                    // still grow into a break) -- invisible until the next
-                    // sweep.  The turn is closed, so commit it now.
-                    if (audioTurnEnded) {
-                        const seg = segments[segments.length - 1];
-                        if (seg && seg.wrapper && seg.wrapper.hasAttribute('data-raw')) {
-                            renderRawTail(seg.wrapper, segments.length - 1);
+                try {
+                    // `shown` (not a pause flag) is the display test: a
+                    // pause that landed BEFORE this paragraph's display
+                    // timer fired cleared that timer, so the re-speak must
+                    // display it; a pause that landed after the display
+                    // (the in-flight paragraph's re-speak) skips it
+                    // (already on the page -- never shown twice).
+                    if (!item.shown) {
+                        displayParagraph(item.text);
+                        // The turn may have ended while this paragraph was
+                        // queued: its turn-end sweep already ran, and a
+                        // final paragraph without a trailing blank line
+                        // stays uncommitted in raw mode (its trailing
+                        // newline could still grow into a break) --
+                        // invisible until the next sweep.  This item's turn
+                        // is closed (its turn end outran its paced display),
+                        // so commit it now.
+                        if (audioTurnCount > item.turn) {
+                            const seg = segments[segments.length - 1];
+                            if (seg && seg.wrapper && seg.wrapper.hasAttribute('data-raw')) {
+                                renderRawTail(seg.wrapper, segments.length - 1);
+                            }
                         }
                     }
+                    item.shown = true;
+                    if (audioGateOn()) {
+                        // At most one live source (a stale one would sound
+                        // under this one -- two offset voices).
+                        reapStaleSources();
+                        const src = ctx.createBufferSource();
+                        src.buffer = item.buffer;
+                        src.connect(ctx.destination);
+                        src.onended = function () {
+                            if (liveSource === src) liveSource = null;
+                            audioPlaying = null;
+                            audioCurrent = null;
+                            pumpAudio();
+                        };
+                        src.start(start);
+                        audioPlaying = src;
+                        liveSource = src;
+                    }
+                } catch (err) {
+                    // The display pipeline can throw (a render failure):
+                    // clear the in-flight state (a stuck audioCurrent
+                    // would freeze the pump's turn-ended check) so the
+                    // rest of the queue still drains, and let the
+                    // turn-displayed report below run (the server's
+                    // prompt wait must not ride on a failed render).
+                    console.error('[ws] ERROR displaying a paced paragraph:', err);
+                    audioCurrent = null;
+                    audioPlaying = null;
                 }
-                item.shown = true;
-                if (audioGateOn()) {
-                    const src = ctx.createBufferSource();
-                    src.buffer = item.buffer;
-                    src.connect(ctx.destination);
-                    src.onended = function () {
-                        audioPlaying = null;
-                        audioCurrent = null;
-                        pumpAudio();
-                    };
-                    src.start(start);
-                    audioPlaying = src;
-                }
-                // The last paragraph has reached the page (its audio may
-                // still be playing): the whole turn has.
-                if (audioTurnEnded && audioQueue.length === 0) sendTurnDisplayed();
+                // This paragraph has reached the page (its audio may still
+                // be playing): the owed turn may be done.
+                if (turnDisplayedDue()) sendTurnDisplayed(audioDisplayTurn);
             }, delayMs);
+        }
+
+        // Shift the queue front, keeping the held-prefix count in step
+        // (a played held item is no longer held -- the count tracks the
+        // prefix, so new arrivals behind it stay subject to the bound).
+        function dequeueAudioItem() {
+            const item = audioQueue.shift();
+            if (audioHeldCount > 0) audioHeldCount--;
+            return item;
         }
 
         function pumpAudio() {
@@ -187,7 +310,7 @@
             while (audioQueue.length > 0) {
                 const item = audioQueue[0];
                 if (item.buffer && audioGateOn()) {
-                    audioQueue.shift();
+                    dequeueAudioItem();
                     scheduleAudioItem(item);
                     return;  // the source's onended drives the next pump
                 }
@@ -195,40 +318,39 @@
                 // gate is off/locked: fail open -- display it now, no
                 // pacing (an already-shown item -- a replay held by a
                 // pause -- is never displayed twice).
-                audioQueue.shift();
+                dequeueAudioItem();
                 if (!item.shown) {
                     displayParagraph(item.text);
                     item.shown = true;
                 }
-                if (audioTurnEnded && audioQueue.length === 0) sendTurnDisplayed();
+                if (turnDisplayedDue()) sendTurnDisplayed(audioDisplayTurn);
             }
-            // Turn ended, queue drained, no in-flight paragraph: every
-            // paragraph's text has reached the page (the last one's audio
-            // may still be playing -- the prompt follows the display, not
-            // the playback, as with a closed gate).
-            if (audioTurnEnded && !audioCurrent) sendTurnDisplayed();
+            // Queue drained (or the in-flight paragraph is the owed turn's
+            // last, already displayed -- the prompt follows the display,
+            // not the playback, as with a closed gate).
+            if (turnDisplayedDue()) sendTurnDisplayed(audioDisplayTurn);
         }
 
         // The interrupted-turn hold (SEG_AUDIO pause): stop and KEEP the
         // queue -- a resume re-speaks the in-flight paragraph from its
-        // start (its display is kept), then the rest, then whatever the
-        // server sends next.  The interrupted turn is never display-waited
-        // (lim sends no turn-displayed request for it), so the pending
-        // uplink is dropped.
+        // start (its display is kept when it already ran, shown), then the
+        // rest, then whatever the server sends next.  The interrupted turn
+        // is never display-waited (lim sends no turn-displayed request for
+        // it), so the pending uplink is dropped.
         function audioPause() {
             audioPaused = true;
-            audioTurnEnded = false;
+            audioDisplayTurn = -1;  // the server resolves its own wait
             if (audioCurrentTimer) { clearTimeout(audioCurrentTimer); audioCurrentTimer = null; }
-            if (audioPlaying) {
-                audioPlaying.onended = null;
-                try { audioPlaying.stop(); } catch (e) { }
-                audioPlaying = null;
-            }
+            killLiveSource();
+            audioPlaying = null;
             if (audioCurrent) {
-                audioCurrent.replay = true;
                 audioQueue.unshift(audioCurrent);
                 audioCurrent = null;
             }
+            // The whole queue is now the hold: exempt it from the
+            // backlog drop (the resume re-speaks it -- releasing it as
+            // text would destroy the hold).
+            audioHeldCount = audioQueue.length;
             audioNextStart = 0;
         }
 
@@ -248,13 +370,11 @@
         // withheld (fail open).
         function audioFlush() {
             audioPaused = false;
-            audioTurnEnded = false;
+            audioHeldCount = 0;  // the hold is released with the queue
+            audioDisplayTurn = -1;
             if (audioCurrentTimer) { clearTimeout(audioCurrentTimer); audioCurrentTimer = null; }
-            if (audioPlaying) {
-                audioPlaying.onended = null;
-                try { audioPlaying.stop(); } catch (e) { }
-                audioPlaying = null;
-            }
+            killLiveSource();
+            audioPlaying = null;
             if (audioCurrent && !audioCurrent.shown) displayParagraph(audioCurrent.text);
             audioCurrent = null;
             for (const item of audioQueue.splice(0)) {
@@ -264,9 +384,47 @@
         }
 
         function queueAudioPara(text) {
-            audioQueue.push({ text: text, buffer: pendingAudioPcm, shown: false, replay: false });
+            audioQueue.push({ text: text, buffer: pendingAudioPcm, shown: false,
+                              turn: audioTurnCount });
             pendingAudioPcm = null;
             pumpAudio();
+            // The bound applies to the NON-held tail only: the hold (the
+            // interrupted turn's remainder) is queued ahead of the new
+            // arrivals and is never released as text -- re-speaking it is
+            // the point of the resume.  A held prefix beyond the bound is
+            // the user's deliberate hold, not a runaway LLM.
+            if (nonHeldDuration() > AUDIO_QUEUE_MAX_SEC) audioDropBacklog();
+        }
+
+        // Queued playback duration of the non-held tail (the arrivals
+        // after the hold prefix -- the only backlog the bound targets).
+        function nonHeldDuration() {
+            let d = 0;
+            for (let i = audioHeldCount; i < audioQueue.length; i++)
+                if (audioQueue[i].buffer) d += audioQueue[i].buffer.duration;
+            return d;
+        }
+
+        // The playback backlog bound: the NON-held queued audio would
+        // outlast AUDIO_QUEUE_MAX_SEC (a long LLM turn piling up a
+        // multi-hour backlog) -- release the non-held tail as plain text
+        // now: the page catches up to the wire and the owed "D<n>" stays
+        // due, while the in-flight paragraph keeps playing and the held
+        // prefix (the interrupted-turn hold) stays queued for its
+        // resume.  One visible notice: the released text otherwise
+        // scrolls by silently.
+        function audioDropBacklog() {
+            const start = Math.min(audioHeldCount, audioQueue.length);
+            if (start >= audioQueue.length) return;  // hold only: keep it
+            const dropped = audioQueue.splice(start);
+            for (const item of dropped) {
+                if (!item.shown) displayParagraph(item.text);
+            }
+            console.info('[audio] backlog bound: ' + dropped.length +
+                         ' paragraph(s) released as text (held prefix ' +
+                         start + ' kept)');
+            setStatus('Audio backlog released as text', 'connected');
+            if (turnDisplayedDue()) sendTurnDisplayed(audioDisplayTurn);
         }
 
         function onBrowserAudioControl(cmd) {
@@ -284,9 +442,9 @@
             // every paragraph immediately -- nothing to report).
             if (audioState !== 'on') return;
             if (audioQueue.length === 0 && !audioCurrent) {
-                sendTurnDisplayed();  // already displayed (or an empty turn)
+                sendTurnDisplayed(audioTurnCount);  // already displayed (or an empty turn)
             } else {
-                audioTurnEnded = true;  // pumpAudio fires it at the last paragraph
+                audioDisplayTurn = audioTurnCount;  // due when its last paragraph shows
             }
         }
 
@@ -322,11 +480,12 @@
         // inline).  The server also sends lim's on/off/pause/resume through
         // this byte, mirrored to the playback queue (see onBrowserAudioControl).
         const SEG_AUDIO      = '\x08';
-        // Speaker-icon state (payload "on <n>"/"off <n>", the icon shows
-        // while the server's gate is on; n re-syncs the uplink counter on
-        // the connect replay).  Server -> browser only; a control byte
-        // LLM text effectively never contains (a newline could, so \x0a
-        // is out).
+        // Speaker-icon state (payload "on <n>"/"off <n>" for toggles, a
+        // leading space plus "on <n>"/"off <n>" for the connect replay --
+        // the marker, not the position, marks the authoritative count:
+        // resyncs audioTurnCount).  Server -> browser only; a control
+        // byte LLM text effectively never contains (a newline could, so
+        // \x0a is out).
         const SEG_AUDIO_STATE = '\x13';
         // A spoken paragraph (payload: the paragraph text, this segment's
         // stream encoding).  Pairs with the binary PCM frame that precedes
@@ -2611,31 +2770,38 @@
                             i += (m ? m[0].length : 0);
                             pendingType = null;
                         } else if (ch === SEG_AUDIO_STATE) {
-                            // "on <n>"/"off <n>" payload (n = the server's
-                            // SEG_TURN_ENDs already broadcast), consumed
-                            // inline: a control signal (the speaker icon),
-                            // never a segment.  The FIRST state of this
-                            // connection (the connect replay) re-syncs the
-                            // uplink counter: a tab that outlived a server
-                            // restart (or joined late) starts at zero and
-                            // its "D<n>" would never match the server's
-                            // pending wait.  Later states (toggles) carry
-                            // the count too, ignored -- every broadcast
-                            // turn end has already been counted here.
-                            audioState = (data.startsWith('on', i + 1)) ? 'on' : 'off';
-                            let sp = data.indexOf(' ', i + 1);
-                            let end = (sp >= 0) ? sp : i + 1 + ((audioState === 'on') ? 2 : 3);
+                            // Payload (n = the server's SEG_TURN_ENDs
+                            // already broadcast), consumed inline: a
+                            // control signal (the speaker icon), never a
+                            // segment.  The connect replay -- marked by a
+                            // leading space, which only it carries --
+                            // re-syncs the uplink counter: a tab that
+                            // outlived a server restart (or joined late)
+                            // starts at zero and its "D<n>" would never
+                            // match the server's pending wait.  The
+                            // marker makes the replay authoritative
+                            // regardless of arrival order (a toggle
+                            // broadcast can beat it to the wire; its
+                            // count, though current, is the wrong base
+                            // while a turn end is still held in the
+                            // server's hold and the tab would count it
+                            // again when it is broadcast).
+                            const replay = (data[i + 1] === ' ');
+                            const p = (replay) ? i + 2 : i + 1;
+                            audioState = (data.startsWith('on', p)) ? 'on' : 'off';
+                            let sp = data.indexOf(' ', p);
+                            let end = (sp >= 0) ? sp : p + ((audioState === 'on') ? 2 : 3);
                             if (sp >= 0) {
                                 let d = sp + 1;
                                 while (d < data.length &&
                                        data[d] >= '0' && data[d] <= '9') d++;
-                                if (!audioStateSynced && d > sp + 1) {
+                                if (replay && !audioStateSynced && d > sp + 1) {
                                     audioTurnCount =
                                         parseInt(data.substring(sp + 1, d), 10);
                                 }
-                                audioStateSynced = true;
                                 end = d - 1;
                             }
+                            if (replay) audioStateSynced = true;
                             i = end;
                             pendingType = null;
                             if (audioState === 'on' && !audioHintShown) {

@@ -107,11 +107,14 @@ def allowed_ws_origins():
 # content.  SEG_AUDIO is a command from lim (payload on/off -- the
 # in-session /audio toggle, plus the off that lim asserts at session
 # start and clean exit; pause/resume -- the interrupted-turn temporary
-# mute and its /continue re-open), handled by the consumer.
+# mute and its /continue re-open; flush -- the /clear drain, which
+# releases the browser's queue and the unspoken hold as plain text
+# but leaves the gate open), handled by the consumer.
 # The server -> browser side carries the display segments, the speaker-
 # icon state (SEG_AUDIO_STATE, payload "on"/"off" plus a SEG_TURN_END
-# count -- the connect replay's count re-syncs a (re)connecting tab's
-# uplink counter, see _state_payload), the speech queue commands (SEG_AUDIO
+# count; the connect replay's payload carries a leading space marking
+# it authoritative -- that count re-syncs a (re)connecting tab's uplink
+# counter, see _state_payload), the speech queue commands (SEG_AUDIO
 # payload pause/resume/off/flush -- the browser's playback queue mirrors
 # the server's gate, see the TTS note), SEG_AUDIO_PARA (a spoken
 # paragraph's text, paired with the binary PCM frame that precedes it on
@@ -214,6 +217,11 @@ SEG_PREFIXES = (SEG_RELOAD, SEG_LLM_TEXT, SEG_TOOL_LABEL, SEG_HTML,
 # reaches its page, and the server writes the reply byte on that uplink,
 # with fail-opens for a closed gate, a missing browser, and a browser
 # that leaves (see _turn_displayed_notify / _on_browser_displayed).
+# The turn end + notify themselves are processed as soon as dequeued:
+# the release drain stops on a queued SEG_NOTIFY (the 'end' of
+# _pending_signal), so the 120 s backstop arms without waiting for the
+# unspoken remainder's synthesis -- the prompt always returns on its
+# own (lim mirrors the bound locally; see wait_prompt_ready).
 #
 # Audio is per-session: lim asserts off at session start (a fresh
 # process silences a server left on by a crashed predecessor) and on
@@ -333,6 +341,23 @@ _hold = []               # ordered [seg_type, payload] pairs
 # SEG_TURN_END / SEG_RELOAD pair that opens the new turn.
 _preempt = False
 
+# The number of HELD turn ends (SEG_TURN_END items in the hold, not yet
+# broadcast) that the active /continue continuation must cross: while > 0
+# the 'turn' preemption is suppressed -- the LLM text after a held turn
+# end is the same turn continuing, not a new prompt (a misfire would flush
+# the browser's held queue to text and release the rest of the turn
+# unspoken).  A count, not a flag: a double interrupt can hold TWO ends
+# (the drain of the first resume never reached the first end before the
+# second pause), and the continuation crosses both -- a flag cleared at
+# the first end would misfire on the second.  Armed from the hold at the
+# 'resume' handling (or by a drain scan that sees the resume in the queue
+# before the consumer does), decremented as the drain broadcasts the held
+# ends, and zeroed on off/on/flush state changes (a new cycle).  A pause
+# leaves it untouched: the count still describes the held ends (which
+# keeps suppressing a misfire on the continuation's own text while the
+# gate is paused), and the next resume re-arms from the hold anyway.
+_cont_ends = 0
+
 # Consumer state: the segment type carried across queue items, since a FIFO
 # read can split a prefix+content write (see _split_segments).
 _pending_type = None
@@ -373,24 +398,25 @@ def _broadcast(seg_type, payload=''):
             print(f"[WARNING] Send failed for a client: {e}")
 
 
-def _state_payload(on, turn_count):
-    """A SEG_AUDIO_STATE payload: "on"/"off" plus a SEG_TURN_END count.
-    A browser re-syncs its uplink counter from the count in the FIRST
-    state it sees on a connection (the connect replay): a tab that
-    outlived a server restart (or joined late) starts at zero and its
-    "D<n>" would never match the server's pending wait, wedging the
-    prompt.  Later states (toggles) carry the count too, but the
-    browser ignores it (it has already seen every broadcast turn end)."""
-    return ('on ' if on else 'off ') + str(turn_count)
+def _state_payload(on, turn_count, replay=False):
+    """A SEG_AUDIO_STATE payload: "on"/"off" plus a SEG_TURN_END count,
+    and a leading space (a marker only the connect replay carries) when
+    `replay`.  The marker, not the message's position, makes the count
+    authoritative: a browser re-syncs its uplink counter only from the
+    marked replay, so a toggle broadcast that races the replay to the
+    wire cannot set the wrong base (a tab that outlived a server
+    restart or joined late starts at zero and its "D<n>" would never
+    match the server's pending wait, wedging the prompt).  Toggle
+    states carry the count too, but unmarked: the browser ignores it
+    (it has already seen every broadcast turn end)."""
+    return ((' ' if replay else '')
+            + ('on ' if on else 'off ') + str(turn_count))
 
 
 def _broadcast_audio_state():
     """The browser's speaker icon (status bar): shown while the speech
-    gate is on (SEG_AUDIO_STATE).  Replayed to late-connecting browsers
-    via _last_audio_state."""
-    global _last_audio_state
-    _last_audio_state = _state_payload(_audio_on, _turn_count)
-    _broadcast(SEG_AUDIO_STATE, _last_audio_state)
+    gate is on (SEG_AUDIO_STATE)."""
+    _broadcast(SEG_AUDIO_STATE, _state_payload(_audio_on, _turn_count))
 
 
 async def _ensure_tts(loop):
@@ -514,41 +540,101 @@ def _pending_signal(queue):
     """The first pending control in the FIFO queue that should take
     effect at the next paragraph boundary, in queue order: 'off' (a
     /audio off write -- lim's clean exit sends the same), 'pause' (a
-    temporary mute -- lim's interrupted-turn write), 'reload' (a
-    SEG_RELOAD write -- the /load rebuild), or 'turn' (an LLM-text
-    prefix after a SEG_TURN_END -- the user typed a new prompt).  The
-    LLM outruns the speech, so a control sits in the queue behind
-    generated text; applying it at the boundary (instead of after the
-    whole backlog) is what keeps the conversation in sync.  Items are
-    drained and re-queued in order (no await in between, so nothing can
-    interleave on the single-threaded loop).  A spurious control byte in
-    LLM text would have to form a literal off/reload/turn-end+text
-    sequence to trip this -- the same trust the segment protocol itself
-    rests on."""
-    seen_end = False
-    for _ in range(queue.qsize()):
-        item = queue.get_nowait()
+    temporary mute -- lim's interrupted-turn write), 'flush' (a /clear
+    write -- the drain that leaves the gate open), 'reload' (a
+    SEG_RELOAD write -- the /load rebuild), 'turn' (an LLM-text prefix
+    after a SEG_TURN_END -- the user typed a new prompt; the turn end
+    may already be in the hold rather than the queue -- dequeued but
+    not broadcast, behind the unspoken remainder; a /continue resume's
+    continuation text is NOT a new prompt: a 'resume' earlier in the
+    queue, or already handled, suppresses the 'turn' candidate, as does
+    the paused gate -- a continuation that outran the pause, its resume
+    consumed before the pause landed, is the only such text without a
+    fresh prompt's '\x08on' ahead of it in the queue), or
+    'end' (a queued
+    SEG_NOTIFY -- a completed turn's end + display request): 'end'
+    applies no state -- it just stops the drain so the consumer
+    dequeues the pair promptly (the turn end is broadcast and the
+    display wait armed as soon as they are dequeued, not after the
+    remainder's synthesis -- the prompt's 120 s backstop must not ride
+    on the speech).  The LLM outruns the speech, so a control sits in
+    the queue behind generated text; applying it at the boundary
+    (instead of after the whole backlog) is what keeps the
+    conversation in sync.  Items are drained and re-queued in order (no
+    await in between, so nothing can interleave on the single-threaded
+    loop).  A spurious control byte in LLM text would have to form a
+    literal off/pause/flush/reload/on/turn-end+text/turn-end sequence to
+    trip this -- the same trust the segment protocol itself rests on."""
+    global _cont_ends
+    # A turn end the consumer already dequeued but the hold has not
+    # broadcast (it sits behind the unspoken remainder): LLM text queued
+    # after it starts a new turn ('turn') with no turn end in the queue.
+    # That test excludes a /continue resume: a 'resume' earlier in the
+    # queue (or already handled -- _cont_ends) means the text is the SAME
+    # turn continuing after its held turn end, not a new prompt, and the
+    # preemption must not fire on it.
+    hold_ends = sum(1 for seg_type, _ in _hold
+                    if seg_type == SEG_TURN_END)
+    seen_end = hold_ends > 0
+    # True peek: re-queue in order.  A per-item get/put would rotate each
+    # scanned item to the tail and reorder the controls (a stale pause
+    # would then re-fire after the resume it belonged to).
+    items = [queue.get_nowait() for _ in range(queue.qsize())]
+    on_seen = False  # a '\x08on' in an earlier scanned item: a fresh
+    # prompt is queued (its text follows it, in order)
+    for item in items:
         i_off = item.find('\x08off')
         i_pause = item.find('\x08pause')
+        i_flush = item.find('\x08flush')
+        i_on = item.find('\x08on')
+        i_resume = item.find('\x08resume')
         i_reload = item.find('\x01')
+        i_end = item.find('\x09')
         i_turn = -1
-        i_end = item.rfind('\x07')
-        if i_end >= 0:
+        i_te = item.rfind('\x07')
+        if i_te >= 0:
             seen_end = True
-            tail = item[i_end + 1:]
+            tail = item[i_te + 1:]
             if '\x02' in tail:
-                i_turn = i_end + 1 + tail.index('\x02')
+                i_turn = i_te + 1 + tail.index('\x02')
         elif seen_end and '\x02' in item:
             i_turn = item.index('\x02')
+        if i_turn >= 0 and (_cont_ends or
+                            (i_resume >= 0 and i_resume < i_turn) or
+                            (_paused and not (on_seen or
+                                              (i_on >= 0 and i_on < i_turn)))):
+            # Not a new turn: a /continue continuation (a resume in
+            # the queue, or already handled -- _cont_ends), or --
+            # the gate being paused -- a /continue continuation
+            # that outran the pause: its resume was consumed before
+            # the pause landed, so no resume sits in the queue, and
+            # its text (still queued behind a held turn end the
+            # drain has not crossed) must not flush the browser's
+            # held queue.  A fresh prompt is still recognized: lim
+            # writes its '\x08on' ahead of its text.
+            i_turn = -1
+        if i_on >= 0:
+            on_seen = True
+        if i_resume >= 0 and _cont_ends == 0:
+            # The resume is in the queue, not yet handled: arm the
+            # continuation for every end visible now (hold + queue --
+            # in order, all of them precede the resume, so the
+            # continuation crosses each one).  The consumer's resume
+            # handling re-arms the same count (the queue's ends have
+            # moved into the hold by then).
+            _cont_ends = hold_ends + sum(it.count('\x07') for it in items)
         best, best_sig = -1, None
         for name, pos in (('off', i_off), ('pause', i_pause),
-                          ('reload', i_reload), ('turn', i_turn)):
+                          ('flush', i_flush), ('reload', i_reload),
+                          ('end', i_end), ('turn', i_turn)):
             if pos >= 0 and (best_sig is None or pos < best):
                 best, best_sig = pos, name
         if best_sig is not None:
-            queue.put_nowait(item)
+            for queued in items:
+                queue.put_nowait(queued)
             return best_sig
-        queue.put_nowait(item)
+    for queued in items:
+        queue.put_nowait(queued)
     return None
 
 
@@ -575,18 +661,67 @@ async def _release(queue):
     the release waits for more text; once the run closes (a later
     segment -- turn end, a tool call -- follows) its remainder is the
     final paragraph, sent like any other."""
-    global _preempt, _turn_broadcast
+    global _preempt, _turn_broadcast, _paused, _cont_ends
     loop = asyncio.get_running_loop()
     while _hold:
-        if _paused and _hold[0][0] == SEG_LLM_TEXT:
-            return          # paused: keep the unspoken remainder
         seg_type, payload = _hold[0]
         if seg_type != SEG_LLM_TEXT:
             _broadcast(seg_type, payload)
             if seg_type == SEG_TURN_END:
                 _turn_broadcast += 1
+                if _cont_ends > 0:
+                    _cont_ends -= 1  # the continuation crosses this held
+                    # end; the last one it crosses re-arms the
+                    # preemption for the following new turn.
             _hold.pop(0)
             continue
+        # A pending control takes effect at this paragraph boundary --
+        # scanned BEFORE the pause/gate checks so a new turn or a reload
+        # queued behind a held (paused) remainder still reaches the
+        # browser: the pause must never wedge the drain against the next
+        # turn (lim's own 'on' for a fresh prompt after an interrupted
+        # turn unpauses earlier, in the consumer; this is the
+        # drain-side safety net, and it also covers a SEG_RELOAD queued
+        # behind the held remainder).
+        sig = _pending_signal(queue)
+        if sig == 'off':
+            _audio_off()
+            return
+        if sig == 'pause':
+            _apply_pause()
+            return
+        if sig == 'flush':
+            _audio_flush()
+            return
+        if sig in ('turn', 'reload'):
+            # A new turn (or a /load rebuild) is queued: the browser
+            # still holds this turn's audio -- flush it to plain text
+            # NOW (before the verbatim tail below), then the old turn's
+            # remainder goes out unspoken and the new turn is sent as
+            # soon as it arrives.  A pause in flight is abandoned with
+            # it (the user moved on -- a new prompt never waits for the
+            # previous turn's audio).
+            _preempt = True
+            _paused = False
+            _broadcast(SEG_AUDIO, 'flush')
+            # Consume this paragraph verbatim now (the _preempt branch's
+            # job): a bare `continue` would re-scan the same queue with
+            # the same hold and re-trigger this very signal forever --
+            # the signal was only peeked, nothing was consumed -- a tight
+            # loop with no await that freezes the event loop (the server
+            # then listens but never serves).
+            _hold.pop(0)
+            _broadcast(SEG_LLM_TEXT, payload)
+            continue
+        if sig == 'end':
+            # A turn end + display request is queued: stop so the
+            # consumer can dequeue them (their processing -- the
+            # broadcast and the display wait's arming -- must not ride
+            # on the remainder's synthesis).  The consumer resumes this
+            # drain once they are processed.
+            return
+        if _paused:
+            return          # paused: keep the unspoken remainder
         if not (_audio_on and _tts is not None):
             # Gate closed: release the whole run, verbatim, unspoken.
             _hold.pop(0)
@@ -597,22 +732,6 @@ async def _release(queue):
             # the new turn (after the turn end / reload) is sent as usual.
             _hold.pop(0)
             _broadcast(SEG_LLM_TEXT, payload)
-            continue
-        sig = _pending_signal(queue)
-        if sig == 'off':
-            _audio_off()
-            return
-        if sig == 'pause':
-            _apply_pause()
-            return
-        if sig in ('turn', 'reload'):
-            # A new turn (or a /load rebuild) is queued: the browser
-            # still holds this turn's audio -- flush it to plain text
-            # NOW (before the verbatim tail below), then the old turn's
-            # remainder goes out unspoken and the new turn is sent as
-            # soon as it arrives.
-            _preempt = True
-            _broadcast(SEG_AUDIO, 'flush')
             continue
         br = payload.find('\n\n')
         if br < 0 and len(_hold) == 1:
@@ -636,16 +755,45 @@ def _apply_pause():
     -- a Ctrl+C that cancels it -- is resolved now: its byte is stale
     (drained by lim's next wait) or wakes the poll the interrupt is also
     waking.  Idempotent."""
-    global _audio_on, _paused, _displayed_pending
+    global _audio_on, _paused, _displayed_pending, \
+        _pause_resolved_turn
     if not _audio_on or _paused:
         return
     _paused = True
     _audio_on = False
     if _displayed_pending >= 0:
+        _pause_resolved_turn = _displayed_pending  # the 'resume' re-arms it
         _displayed_pending = -1
         _write_displayed()
     _broadcast(SEG_AUDIO, 'pause')
     _broadcast_audio_state()  # gate closed: the icon hides
+
+
+def _audio_flush():
+    """The /clear drain: the browser's queue is flushed to plain text
+    (the old turn's remainder is shown, not spoken) and the unspoken
+    hold is released verbatim -- but the gate STAYS open (audio must
+    continue for the new conversation).  An open gate needs no state
+    broadcast (the icon already shows); a PAUSED gate reopens, and
+    the pause's state broadcast had hidden the icon (and closed the
+    browser's playback gate), so the state must go again -- without
+    it the new conversation's paragraphs would queue as audio the
+    browser never plays.  A repeat of the drain (the queued item
+    after a paragraph-boundary pre-apply) only re-drains the
+    now-empty queue and hold."""
+    global _audio_on, _paused, _displayed_pending, _cont_ends, \
+        _pause_resolved_turn
+    _cont_ends = 0  # a new conversation cycle
+    _pause_resolved_turn = -1  # the remainder goes out as text, unspoken
+    if _paused:
+        _paused = False
+        _audio_on = True
+        _broadcast_audio_state()
+    if _displayed_pending >= 0:
+        _displayed_pending = -1
+        _write_displayed()
+    _broadcast(SEG_AUDIO, 'flush')
+    _flush_hold()
 
 
 def _audio_off():
@@ -661,7 +809,10 @@ def _audio_off():
     stale drain at the next wait).  Idempotent: a repeated off (e.g. the
     queued command item after a paragraph-boundary pre-apply) is a
     no-op."""
-    global _audio_on, _paused, _displayed_pending
+    global _audio_on, _paused, _displayed_pending, _cont_ends, \
+        _pause_resolved_turn
+    _cont_ends = 0
+    _pause_resolved_turn = -1  # the remainder goes out as text, unspoken
     if not _audio_on and not _paused:
         return
     _paused = False
@@ -674,7 +825,7 @@ def _audio_off():
     _broadcast_audio_state()  # gate closed: the icon hides
 
 
-async def _on_audio_toggle(payload):
+async def _on_audio_toggle(payload, queue):
     """SEG_AUDIO handler: the audio-state commands from lim (/audio
     on|off, plus the interrupted-turn pause and the /continue resume).
     Audio is
@@ -687,10 +838,14 @@ async def _on_audio_toggle(payload):
     without releasing it, so that remainder is sent before the new text
     (the browser re-speaks its held audio first, then plays the new
     pairs); an explicit 'on' instead re-syncs (the paused remainder is
-    released unspoken, the browser's queue flushed to plain text)."""
-    global _audio_on, TTS_VOICE, _paused
+    released unspoken, the browser's queue flushed to plain text).
+    'flush' (a /clear) drains the browser's queue and the unspoken
+    hold to plain text but leaves the gate open -- see _audio_flush."""
+    global _audio_on, TTS_VOICE, _paused, _cont_ends, _pause_resolved_turn
     loop = asyncio.get_running_loop()
     if payload == 'on':
+        _cont_ends = 0  # an explicit toggle, not a continuation
+        _pause_resolved_turn = -1  # a fresh turn: nothing is re-armed
         if _paused:
             # Explicit toggle: re-sync to the fresh turn -- the paused
             # remainder is released unspoken (the display catches up),
@@ -730,10 +885,37 @@ async def _on_audio_toggle(payload):
         if await _ensure_tts(loop):
             _paused = False
             _audio_on = True
+            # The following LLM text is this turn's continuation, not a
+            # new prompt: it crosses every end the hold still keeps
+            # (the interrupted turn's end among them -- a double
+            # interrupt can hold two, and the continuation crosses
+            # both).  Ends appended later (this continuation's own end)
+            # are not counted: the drain decrements down to zero before
+            # it can reach them.
+            _cont_ends = sum(1 for seg_type, _ in _hold
+                             if seg_type == SEG_TURN_END)
             _broadcast(SEG_AUDIO, 'resume')
             _broadcast_audio_state()  # the icon appears
+            # A pause resolved this turn's display wait (a Ctrl+C during
+            # the post-turn tail): re-arm it now that the gate reopens --
+            # the re-spoken remainder's last paragraph is still the
+            # browser's report that resolves lim's deferred prompt (its
+            # /continue re-wait); the pause's own resolution byte is
+            # stale (lim drops it).  Only when the flag names the CURRENT
+            # turn: a newer turn's end advanced the count, and its own
+            # notify will arm afresh.
+            if _pause_resolved_turn == _turn_count:
+                _turn_displayed_notify()
+            _pause_resolved_turn = -1
+            # Reopen the drain: the held remainder (and the interrupted
+            # turn's held end) is released before the new text, so its
+            # synthesis starts at once rather than with the first new
+            # token.
+            await _release(queue)
     elif payload == 'pause':
         _apply_pause()
+    elif payload == 'flush':
+        _audio_flush()
     elif payload == 'off':
         _audio_off()
 
@@ -800,6 +982,14 @@ _displayed_early = -1    # a "D<n>" that arrived before its SEG_NOTIFY
 # exercise it at seconds instead of minutes).
 DISPLAYED_TIMEOUT = int(os.environ.get('LIM_DISPLAYED_TIMEOUT', '120'))
 _displayed_timer = None  # the in-flight backstop task (cancelled on resolve)
+# The turn whose display wait a pause RESOLVED (a Ctrl+C during the
+# post-turn tail: the browser's report was due, the mute cancelled the
+# wait and wrote its resolution byte).  The 'resume' handler re-arms
+# that wait, because the re-spoken remainder's last paragraph is still
+# the browser's report that resolves lim's deferred prompt (its /continue
+# re-wait) -- the pause's resolution byte is stale (lim drops it) and
+# must not count as that report.  -1 when none is owed.
+_pause_resolved_turn = -1
 
 
 def _write_displayed():
@@ -837,8 +1027,13 @@ def _turn_displayed_notify():
     the browser's "D<n>" uplink -- unless a fail-open applies: the
     uplink already outran this notify (the in-order processing makes the
     pair unambiguous), the gate is closed (every paragraph went out
-    plain), or no browser is connected."""
-    global _displayed_pending, _displayed_early, _displayed_timer
+    plain), or no browser is connected.  Also the re-arm on a resume
+    after a pause resolved this turn's wait (same arming, same
+    fail-opens)."""
+    global _displayed_pending, _displayed_early, _displayed_timer, \
+        _pause_resolved_turn
+    _pause_resolved_turn = -1  # superseded (or just consumed by the
+    # resume's re-arm): a newer notify owns the pairing now
     if _displayed_early == _turn_count:
         _displayed_early = -1
         _write_displayed()
@@ -871,11 +1066,13 @@ async def _fifo_consumer(queue):
     """Single consumer of the FIFO stream: parses the SEG_* segments in
     order.  The SEG_AUDIO command is handled here (off fails open, see
     the TTS note); a SEG_NOTIFY arms the turn-displayed reply (the
-    browser's "D<n>" uplink writes the byte -- or a fail-open does);
-    every other
-    segment is appended to the hold, and the release then drains it in
-    order -- non-LLM segments verbatim, LLM text paragraph-by-paragraph,
-    each paragraph synthesized and sent to the browser as a (PCM frame,
+    browser's "D<n>" uplink writes the byte -- or a fail-open does) and
+    resumes the release, which the drain's 'end' signal (_pending_signal)
+    stopped so this pair could be dequeued -- the arming must not ride
+    on the unspoken remainder's synthesis; every other segment is
+    appended to the hold, and the release then drains it in order --
+    non-LLM segments verbatim, LLM text paragraph-by-paragraph, each
+    paragraph synthesized and sent to the browser as a (PCM frame,
     SEG_AUDIO_PARA) pair the browser displays in step with its own
     playback.  A SEG_TURN_END or SEG_RELOAD ends a preempted turn (the
     old turn's remainder was released verbatim, unspoken; the new turn
@@ -891,12 +1088,18 @@ async def _fifo_consumer(queue):
             pairs, _pending_type = _split_segments(text, _pending_type)
             for seg_type, payload in pairs:
                 if seg_type == SEG_AUDIO:
-                    if payload in ('on', 'off', 'pause', 'resume'):
-                        await _on_audio_toggle(payload)
+                    if payload in ('on', 'off', 'pause', 'resume', 'flush'):
+                        await _on_audio_toggle(payload, queue)
                     # else: a spurious \x08 inside LLM text (see the
                     # segment protocol) -- ignore it, keep the state.
                 elif seg_type == SEG_NOTIFY:
                     _turn_displayed_notify()
+                    # The drain stopped on this signal (the 'end' of
+                    # _pending_signal) so this pair could be dequeued
+                    # promptly: resume it (it re-scans the queue first,
+                    # so a control queued meanwhile applies at the next
+                    # paragraph boundary).
+                    await _release(queue)
                 elif seg_type in (SEG_TURN_END, SEG_RELOAD):
                     if seg_type == SEG_TURN_END:
                         _turn_count += 1  # the n in the browser's "D<n>"
@@ -915,9 +1118,6 @@ clients = set()
 
 # Buffer the last SEG_SPEED payload for late-connecting browsers.
 _last_speed = [""]
-# The last speaker-icon state, replayed to late-connecting browsers (the
-# server is persistent; a reload mid-session must restore the icon).
-_last_audio_state = "off"
 
 # Marker file for browser connection signaling.
 
@@ -1055,15 +1255,19 @@ async def websocket_handler(request):
             pass
 
     # Replay the speaker-icon state (the server is persistent; a reload
-    # mid-session must restore the icon).  The payload's turn count is
-    # _turn_broadcast, not _turn_count, and must be fresh (not
-    # _last_audio_state): this tab's uplink re-sync starts at the
-    # broadcast count, because a turn end still HELD in the hold
-    # (an interrupted turn) is broadcast after the connect and the tab
-    # must count it once, not twice.
+    # mid-session must restore the icon).  The payload is marked as the
+    # connect replay (leading space): this tab's uplink re-sync starts at
+    # _turn_broadcast, not _turn_count, because a turn end still HELD in
+    # the hold (an interrupted turn) is broadcast after the connect and
+    # the tab must count it once, not twice.  The marker -- not this
+    # message's position -- is what makes the count authoritative: the
+    # awaits here can yield to a toggle broadcast (the consumer runs in
+    # its own task, and the socket is already in `clients`), so a toggle
+    # state can reach the tab first.
     try:
-        await ws.send_str(SEG_AUDIO_STATE + _state_payload(_audio_on,
-                                                           _turn_broadcast))
+        await ws.send_str(SEG_AUDIO_STATE
+                          + _state_payload(_audio_on, _turn_broadcast,
+                                           replay=True))
     except Exception:
         pass
 

@@ -31,6 +31,9 @@ bool should_output_think_blocks();
 
 // --- Initialization ---
 void init_output_stream();
+// (Re)open the event FIFO read end (ENXIO while the server is down);
+// returns the fd, or -1.  wait_prompt_ready retries it per wait.
+int ensure_events_fd();
 
 // --- Pipe Writing ---
 void pipe_write(const char* data, size_t len);
@@ -40,7 +43,7 @@ void stream(const std::string& raw_token);
 void stream_html(const std::string& html);
 void stream_speed(const std::string& speed_text);
 void stream_think(const std::string& text);
-void stream_audio(const std::string& state);  // state: "on"/"off"/"pause"/"resume"
+void stream_audio(const std::string& state);  // state: "on"/"off"/"pause"/"resume"/"flush"
 
 // Defer the return to the user prompt until the server has caught up:
 // send the display-caught-up request (SEG_TURN_NOTIFY), which rides the
@@ -59,6 +62,19 @@ void stream_audio(const std::string& state);  // state: "on"/"off"/"pause"/"resu
 // decides what, if anything, that cancels -- e.g. the audio tail of a
 // completed spoken turn).
 bool wait_prompt_ready();
+// The in-flight twin of wait_prompt_ready: the request (SEG_TURN_NOTIFY)
+// is already on the wire -- a wait cancelled by Ctrl+C left it in flight
+// behind the held remainder -- so no new one is written (a second one
+// would re-arm the server's turn pairing after it has resolved and leave
+// a stale backstop reply that could wake a later wait early).  The
+// stale-byte drain drops the pause's own resolution byte (after a muted
+// turn that is the only byte that can be here -- a genuine display reply
+// cannot be in flight while the gate was closed), so it cannot end the
+// wait: the poll then waits for the server's re-armed reply, written
+// when the re-spoken remainder's last paragraph reaches the browser
+// (the server's backstop bounds it).  Same wake set and return contract
+// otherwise.
+bool wait_prompt_inflight();
 
 // --- Console Output Helpers ---
 // Track whether stdout ended with a newline, so callers can ensure clean line breaks.
@@ -129,6 +145,23 @@ inline std::string terminal_safe(const std::string& in) {
     } else if (c != 0x7f) {
       out.push_back(static_cast<char>(c));
     }
+  }
+  return out;
+}
+// FIFO stream sanitizer: the wire protocol reuses \x01-\x09 as segment
+// prefixes, so model or user text carrying one of those bytes (a tab in
+// particular) would split the stream on the server side -- dropping the
+// tail after the byte and, for \x09, firing a phantom turn-displayed
+// request.  Applied to text CONTENT only (the segment prefixes are
+// written by the stream functions themselves, after this runs, and the
+// % / \ sentinel escapes are printable, so neither is ever touched):
+// \x01-\x09 become spaces, everything else passes through.
+inline std::string fifo_safe(const std::string& in) {
+  std::string out;
+  out.reserve(in.size());
+  for (unsigned char c : in) {
+    if (c >= 0x01 && c <= 0x09) out.push_back(' ');
+    else out.push_back(static_cast<char>(c));
   }
   return out;
 }
