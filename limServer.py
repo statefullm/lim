@@ -750,21 +750,18 @@ def _apply_pause():
     gate and KEEP the unspoken hold (a later 'resume' -- a /continue --
     reopens it and sends that remainder before the new text); tell the
     browser to stop and hold its queue (it re-speaks the held audio from
-    its paragraph on the resume).  The interrupted turn is never
-    display-waited (lim sends no SEG_NOTIFY for it), so a wait in flight
-    -- a Ctrl+C that cancels it -- is resolved now: its byte is stale
-    (drained by lim's next wait) or wakes the poll the interrupt is also
-    waking.  Idempotent."""
-    global _audio_on, _paused, _displayed_pending, \
-        _pause_resolved_turn
+    its paragraph on the resume).  The deferred-prompt wait (if armed)
+    is left untouched -- pause/resume only hold the audio, and the
+    re-spoken tail's last paragraph still answers the original
+    turn-notify (lim's /continue re-wait).  Idempotent."""
+    global _audio_on, _paused, _displayed_pending
     if not _audio_on or _paused:
         return
     _paused = True
     _audio_on = False
-    if _displayed_pending >= 0:
-        _pause_resolved_turn = _displayed_pending  # the 'resume' re-arms it
-        _displayed_pending = -1
-        _write_displayed()
+    # The deferred-prompt wait (if armed) is left untouched: pause/resume
+    # only hold the audio, and the re-spoken tail's last paragraph still
+    # answers the original turn-notify (lim's /continue re-wait).
     _broadcast(SEG_AUDIO, 'pause')
     _broadcast_audio_state()  # gate closed: the icon hides
 
@@ -781,10 +778,8 @@ def _audio_flush():
     browser never plays.  A repeat of the drain (the queued item
     after a paragraph-boundary pre-apply) only re-drains the
     now-empty queue and hold."""
-    global _audio_on, _paused, _displayed_pending, _cont_ends, \
-        _pause_resolved_turn
+    global _audio_on, _paused, _displayed_pending, _cont_ends
     _cont_ends = 0  # a new conversation cycle
-    _pause_resolved_turn = -1  # the remainder goes out as text, unspoken
     if _paused:
         _paused = False
         _audio_on = True
@@ -809,10 +804,8 @@ def _audio_off():
     stale drain at the next wait).  Idempotent: a repeated off (e.g. the
     queued command item after a paragraph-boundary pre-apply) is a
     no-op."""
-    global _audio_on, _paused, _displayed_pending, _cont_ends, \
-        _pause_resolved_turn
+    global _audio_on, _paused, _displayed_pending, _cont_ends
     _cont_ends = 0
-    _pause_resolved_turn = -1  # the remainder goes out as text, unspoken
     if not _audio_on and not _paused:
         return
     _paused = False
@@ -841,11 +834,10 @@ async def _on_audio_toggle(payload, queue):
     released unspoken, the browser's queue flushed to plain text).
     'flush' (a /clear) drains the browser's queue and the unspoken
     hold to plain text but leaves the gate open -- see _audio_flush."""
-    global _audio_on, TTS_VOICE, _paused, _cont_ends, _pause_resolved_turn
+    global _audio_on, TTS_VOICE, _paused, _cont_ends
     loop = asyncio.get_running_loop()
     if payload == 'on':
         _cont_ends = 0  # an explicit toggle, not a continuation
-        _pause_resolved_turn = -1  # a fresh turn: nothing is re-armed
         if _paused:
             # Explicit toggle: re-sync to the fresh turn -- the paused
             # remainder is released unspoken (the display catches up),
@@ -896,17 +888,9 @@ async def _on_audio_toggle(payload, queue):
                              if seg_type == SEG_TURN_END)
             _broadcast(SEG_AUDIO, 'resume')
             _broadcast_audio_state()  # the icon appears
-            # A pause resolved this turn's display wait (a Ctrl+C during
-            # the post-turn tail): re-arm it now that the gate reopens --
-            # the re-spoken remainder's last paragraph is still the
-            # browser's report that resolves lim's deferred prompt (its
-            # /continue re-wait); the pause's own resolution byte is
-            # stale (lim drops it).  Only when the flag names the CURRENT
-            # turn: a newer turn's end advanced the count, and its own
-            # notify will arm afresh.
-            if _pause_resolved_turn == _turn_count:
-                _turn_displayed_notify()
-            _pause_resolved_turn = -1
+            # No re-arm: the deferred-prompt wait, if armed, persists
+            # across the pause; the re-spoken tail's last paragraph
+            # answers it (a notify that arrived while paused armed it).
             # Reopen the drain: the held remainder (and the interrupted
             # turn's held end) is released before the new text, so its
             # synthesis starts at once rather than with the first new
@@ -982,14 +966,6 @@ _displayed_early = -1    # a "D<n>" that arrived before its SEG_NOTIFY
 # exercise it at seconds instead of minutes).
 DISPLAYED_TIMEOUT = int(os.environ.get('LIM_DISPLAYED_TIMEOUT', '120'))
 _displayed_timer = None  # the in-flight backstop task (cancelled on resolve)
-# The turn whose display wait a pause RESOLVED (a Ctrl+C during the
-# post-turn tail: the browser's report was due, the mute cancelled the
-# wait and wrote its resolution byte).  The 'resume' handler re-arms
-# that wait, because the re-spoken remainder's last paragraph is still
-# the browser's report that resolves lim's deferred prompt (its /continue
-# re-wait) -- the pause's resolution byte is stale (lim drops it) and
-# must not count as that report.  -1 when none is owed.
-_pause_resolved_turn = -1
 
 
 def _write_displayed():
@@ -1026,20 +1002,25 @@ def _turn_displayed_notify():
     browser's queue drains (its playback pace), so the reply waits for
     the browser's "D<n>" uplink -- unless a fail-open applies: the
     uplink already outran this notify (the in-order processing makes the
-    pair unambiguous), the gate is closed (every paragraph went out
-    plain), or no browser is connected.  Also the re-arm on a resume
-    after a pause resolved this turn's wait (same arming, same
-    fail-opens)."""
-    global _displayed_pending, _displayed_early, _displayed_timer, \
-        _pause_resolved_turn
-    _pause_resolved_turn = -1  # superseded (or just consumed by the
-    # resume's re-arm): a newer notify owns the pairing now
+    pair unambiguous), or no browser is connected, or the gate is closed
+    for good (audio off -- every paragraph went out plain).  The wait is
+    armed once and persists across a temporary mute: a notify that lands
+    while a pause holds the tail still arms it (a byte now would be
+    stale -- lim is at the prompt, back from the cancelled wait), and
+    the pause and the /continue resume leave it alone; the re-spoken
+    tail's last paragraph then resolves it (lim's /continue re-wait)."""
+    global _displayed_pending, _displayed_early, _displayed_timer
     if _displayed_early == _turn_count:
         _displayed_early = -1
         _write_displayed()
-    elif not clients or not _audio_on:
+    elif not clients:
+        _write_displayed()
+    elif not _audio_on and not _paused:
         _write_displayed()
     else:
+        # Arm the wait (and keep it armed across a pause): pause/resume
+        # only hold the audio, and the re-spoken tail's last paragraph
+        # still answers this notify (lim's /continue re-wait).
         _displayed_pending = _turn_count
         # The browser may be connected but frozen (no uplink will ever
         # come): the one-shot backstop resolves the wait on its own.

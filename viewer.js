@@ -51,12 +51,8 @@
         // must not pile up a multi-hour audio backlog the page chases
         // for minutes); the interrupted-turn hold (the queue at a pause,
         // re-spoken on the resume) is exempt -- it is the user's
-        // deliberate hold, not a runaway LLM; the owed "D<n>" (the prompt
-        // wait) is also sent once the owed turn's remaining playback is
-        // at most D_WAIT_MAX_SEC (the short tail plays out after the
-        // prompt returns).
+        // deliberate hold, not a runaway LLM.
         const AUDIO_QUEUE_MAX_SEC = 180;
-        const D_WAIT_MAX_SEC = 60;
         let audioCtx = null;        // AudioContext (lazy).  Its live state
                                     // is the unlock: some hosts (embedded
                                     // editors) start it running, the rest
@@ -133,28 +129,20 @@
             }
         }
 
-        function queueDuration() {
-            let d = 0;
-            for (const item of audioQueue) if (item.buffer) d += item.buffer.duration;
-            return d;
-        }
-
         // The owed "D<n>" (the n-th turn's last paragraph has reached the
         // page) is due when nothing of the owed turn is still queued.  Its
         // paragraphs were queued BEFORE their own turn end, so they carry
         // tag n-1 (the SEG_TURN_ENDs seen at queue time -- one less than
         // n); a /continue resume drains across the turn end, so items of
         // the resumed (newer) turn -- tags >= n -- may also be queued and
-        // never block it.  A queued remainder of the owed turn defers the
-        // D until the whole queue drains within D_WAIT_MAX_SEC (the tail
-        // plays out after the prompt) or is displayed; the owed turn is
-        // always the newest, so its remainder is the whole queue minus
-        // the newer turn's items.
+        // never block it.  An in-flight paragraph (already pulled out of
+        // the queue) reaches the page when its display timer runs, and the
+        // due check fires there: the prompt follows the last paragraph's
+        // display -- never a playback-duration heuristic.
         function turnDisplayedDue() {
             if (audioDisplayTurn < 0) return false;
             for (const item of audioQueue) {
-                if (item.turn === audioDisplayTurn - 1)
-                    return queueDuration() <= D_WAIT_MAX_SEC;
+                if (item.turn === audioDisplayTurn - 1) return false;
             }
             return true;
         }
@@ -215,10 +203,9 @@
             render(wasAtBottom);
         }
 
-        // The uplink: the n-th turn's last paragraph has reached the page
-        // (or its remaining playback is within D_WAIT_MAX_SEC).  Per-turn,
-        // so a later turn's queued audio never extends an earlier turn's
-        // prompt wait.
+        // The uplink: the n-th turn's last paragraph has reached the page.
+        // Per-turn, so a later turn's queued audio never extends an
+        // earlier turn's prompt wait.
         function sendTurnDisplayed(n) {
             if (n === audioDisplayTurn) audioDisplayTurn = -1;
             if (wsConn && wsConn.readyState === 1) {
@@ -334,12 +321,16 @@
         // The interrupted-turn hold (SEG_AUDIO pause): stop and KEEP the
         // queue -- a resume re-speaks the in-flight paragraph from its
         // start (its display is kept when it already ran, shown), then the
-        // rest, then whatever the server sends next.  The interrupted turn
-        // is never display-waited (lim sends no turn-displayed request for
-        // it), so the pending uplink is dropped.
+        // rest, then whatever the server sends next.  The pending uplink
+        // (audioDisplayTurn) is kept: the server's deferred-prompt wait
+        // persists across the pause, and the re-spoken tail's last
+        // paragraph still answers it.
         function audioPause() {
             audioPaused = true;
-            audioDisplayTurn = -1;  // the server resolves its own wait
+            // audioDisplayTurn is kept: the server's deferred-prompt wait
+            // persists across the pause, and the re-spoken tail's last
+            // paragraph still answers it (the due check fires on the
+            // resume, not here -- the pump is paused).
             if (audioCurrentTimer) { clearTimeout(audioCurrentTimer); audioCurrentTimer = null; }
             killLiveSource();
             audioPlaying = null;
@@ -359,7 +350,9 @@
             // broadcast that reopens the gate may arrive after this
             // command, and it pumps on its own (a pump with the gate
             // closed would release the held queue as text, losing its
-            // audio).
+            // audio).  audioDisplayTurn was kept through the pause, so the
+            // re-spoken tail's last paragraph answers the still-armed
+            // wait when it reaches the page.
             audioPaused = false;
             if (audioGateOn()) pumpAudio();
         }
