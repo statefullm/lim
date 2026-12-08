@@ -452,7 +452,7 @@ The LLM has access to six tools. You don't call them directly; just describe wha
 - **`exec_shell`**: Run a shell command as `$LIM_AI_USER`
 - **`web_search`**: Search the web via SearXNG
 
-Tools are invoked via XML-structured tags in the LLM's output. Results are fed back as continuation tokens into the KV-cache, avoiding the overhead of re-tokenizing the full conversation history.
+Tools are invoked via structured tags in the LLM's output. Results are fed back as continuation tokens into the KV-cache, avoiding the overhead of re-tokenizing the full conversation history.
 
 ### Multi-line Input with Ctrl+J
 

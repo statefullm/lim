@@ -10,17 +10,17 @@ using namespace std;
 using namespace Tokens;
 
 // Longest marker the main scan searches for (PARAM_END); the frontier-clamp
-// tail window is this minus one.  The longest bare tag (<content>) is
-// shorter than PARAM_END.
+// tail window is this minus one.  The longest bare tag (the "@content@"
+// alias) is shorter than PARAM_END.
 static constexpr size_t TOOL_END_MAX_MARK = strlen(PARAM_END);
 // The incomplete FUNC_END the fallback searches for: FUNC_END minus its
-// closing '>'.
+// closing TAG_CLOSE.
 static constexpr size_t TOOL_END_PARTIAL_LEN = strlen(FUNC_END) - 1;
 
 // Find tool call end robustly, handling malformed closing tags, nested FUNC_START in content,
 // and FUNC_START/FUNC_END embedded within parameter values (ignored via in_parameter guard).
-// A parameter region opens with PARAM_START or the bare <name> alias
-// (PARAM_NAMES); PARAM_END is the only exit.
+// A parameter region opens with PARAM_START or the bare TAG_OPEN + name +
+// TAG_CLOSE alias (PARAM_NAMES); PARAM_END is the only exit.
 size_t find_tool_end_robust(const string& text, size_t from_pos, bool* out_in_parameter) {
   string fe_str(FUNC_END);
   string fs_str(FUNC_START);
@@ -38,7 +38,7 @@ size_t find_tool_end_robust(const string& text, size_t from_pos, bool* out_in_pa
     size_t next_end = text.find(fe_str, pos);
     size_t next_ps = text.find(ps_str, pos);
     size_t next_pe = in_parameter ? text.find(pe_str, pos) : string::npos;
-    // The bare <name> alias opens a parameter region too.  Only searched
+    // The bare-tag alias opens a parameter region too.  Only searched
     // outside a parameter: values may legitimately contain bare tags.
     size_t bare_len = 0;
     size_t next_bare = in_parameter ? string::npos : find_bare_param_open(text, pos, bare_len);
@@ -65,7 +65,7 @@ size_t find_tool_end_robust(const string& text, size_t from_pos, bool* out_in_pa
       continue;
     }
     if (type == 4) {
-      // Entered a parameter region via the bare <name> alias.
+      // Entered a parameter region via the bare-tag alias.
       in_parameter = true;
       pos = next_bare + bare_len;
       continue;
@@ -109,7 +109,7 @@ size_t find_tool_end_robust(const string& text, size_t from_pos, bool* out_in_pa
       continue;
     }
     if (pb != string::npos && (pp == string::npos || pb < pp)) {
-      // Entered a parameter region via the bare <name> alias.
+      // Entered a parameter region via the bare-tag alias.
       in_parameter = true;
       pos = pb + bare_len;
       continue;
@@ -123,18 +123,18 @@ size_t find_tool_end_robust(const string& text, size_t from_pos, bool* out_in_pa
     }
     if (pp + partial.length() < text.length()) {
       char next_c = text[pp + partial.length()];
-      if (next_c == '>') {
+      if (next_c == TAG_CLOSE) {
         if (out_in_parameter) *out_in_parameter = in_parameter;
         return pp;
       }
-      size_t garbage_end = text.find('>', pp + partial.length());
+      size_t garbage_end = text.find(TAG_CLOSE, pp + partial.length());
       if (garbage_end != string::npos) {
         if (out_in_parameter) *out_in_parameter = in_parameter;
         return pp + partial.length();
       }
-      // Partial match with no '>' after it -- the model clearly intended to
-      // close the tag but produced garbage instead.  Accept as completed so
-      // the caller can repair the missing '>' and break out of the loop.
+      // Partial match with no TAG_CLOSE after it -- the model clearly intended
+      // to close the tag but produced garbage instead.  Accept as completed so
+      // the caller can repair the missing TAG_CLOSE and break out of the loop.
       if (out_in_parameter) *out_in_parameter = in_parameter;
       return pp + partial.length();
     }
@@ -150,13 +150,14 @@ size_t find_tool_end_robust(const string& text, size_t from_pos, bool* out_in_pa
 void repair_malformed_tool_end(string& text, size_t pos) {
   if (pos >= text.length()) return;
   char next_c = text[pos];
-  if (next_c == '>') return;
-  size_t garbage_end = text.find('>', pos);
+  if (next_c == TAG_CLOSE) return;
+  size_t garbage_end = text.find(TAG_CLOSE, pos);
+  const string close_tag(1, TAG_CLOSE);
   if (garbage_end == string::npos) {
-    text.insert(pos, ">");
+    text.insert(pos, close_tag);
     return;
   }
-  text.replace(pos, garbage_end + 1 - pos, ">");
+  text.replace(pos, garbage_end + 1 - pos, close_tag);
 }
 
 bool ToolEndScanner::scan(const string& text) {
@@ -167,8 +168,9 @@ bool ToolEndScanner::scan(const string& text) {
   // text.compare(from_pos_, FUNC_START) on every call; the text only grows
   // at the tail, so the check is stable once the bytes are decided.  While
   // it is still undetermined (the tail matches a proper FUNC_START prefix)
-  // no complete marker can start at or after from_pos_ (a marker's only
-  // '<' is its first byte), so the scans below are no-ops until it
+  // no complete marker can start at or after from_pos_ (the undetermined
+  // region is a proper FUNC_START prefix, and no byte of FUNC_START after
+  // its first is a TAG_OPEN), so the scans below are no-ops until it
   // resolves.
   if (!skip_done_) {
     const size_t fs_len = strlen(FUNC_START);
@@ -190,7 +192,7 @@ bool ToolEndScanner::scan(const string& text) {
     const size_t next_end   = text.find(FUNC_END, scan);
     const size_t next_ps    = text.find(PARAM_START, scan);
     const size_t next_pe    = in_param_ ? text.find(PARAM_END, scan) : string::npos;
-    // The bare <name> alias opens a parameter region too; only searched
+    // The bare-tag alias opens a parameter region too; only searched
     // outside a parameter (values may legitimately contain bare tags).
     size_t bare_len = 0;
     const size_t next_bare = in_param_ ? string::npos
@@ -243,12 +245,12 @@ bool ToolEndScanner::scan(const string& text) {
   }
 
   // --- Main scan exhausted at 'scan': settle the frontier ---
-  // A marker that is not yet complete must start inside the last
-  // (TOOL_END_MAX_MARK - 1) characters, and no marker can start inside
-  // another marker's byte span ('<' occurs only in the first byte), so the
-  // walk above could not have run past a marker that can still complete:
-  // clamping the frontier to the tail window never skips one, and each
-  // call's scans stay bounded by O(tail + appended).
+  // TOOL_END_MAX_MARK bounds every marker, so one starting at or before
+  // len - TOOL_END_MAX_MARK already has its whole span in the text: the walk
+  // above either found it or it can never complete.  A marker that can still
+  // complete therefore starts at or after the tail, so clamping the frontier
+  // forward skips none, and each call's scans stay bounded by O(tail +
+  // appended).
   const size_t tail = (len > TOOL_END_MAX_MARK - 1) ? len - (TOOL_END_MAX_MARK - 1) : 0;
   pos_ = max(scan, tail);
 
@@ -278,13 +280,13 @@ bool ToolEndScanner::scan(const string& text) {
     fallback_pos_ = max(fallback_pos_, tail_p);
     return false;
   }
-  // The reference's return rules (the garbage-'>' search it performs there
-  // has no effect on the returned position).
-  if (pp + TOOL_END_PARTIAL_LEN < len && text[pp + TOOL_END_PARTIAL_LEN] == '>') {
-    tool_end_ = pp;  // the '>' completes a full FUNC_END
+  // The reference's return rules (the garbage-TAG_CLOSE search it performs
+  // there has no effect on the returned position).
+  if (pp + TOOL_END_PARTIAL_LEN < len && text[pp + TOOL_END_PARTIAL_LEN] == TAG_CLOSE) {
+    tool_end_ = pp;  // the TAG_CLOSE completes a full FUNC_END
   } else {
-    // Garbage before the '>', no '>' at all, or the partial at the end of
-    // the text: accept at the partial's end; the caller repairs.
+    // Garbage before the TAG_CLOSE, no TAG_CLOSE at all, or the partial at
+    // the end of the text: accept at the partial's end; the caller repairs.
     tool_end_ = pp + TOOL_END_PARTIAL_LEN;
   }
   fallback_active_ = false;

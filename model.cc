@@ -536,7 +536,7 @@ vector<llama_token> build_system_prompt_tokens(llama_context *ctx, const string 
 vector<llama_token> build_user_assistant_turn(llama_context *ctx, const string &user_content) {
   // Typed operator input is content, not model output: escape its reserved
   // tokens and tokenize the content with parse_special=false (the safe path)
-  // so reserved tokens the operator typed (turn markers, tool-XML) are not
+  // so reserved tokens the operator typed (turn markers, tool-call tags) are not
   // interpreted structurally -- the same treatment tool results receive.
   string escaped = user_content;
   escape_parameter_tags(escaped);

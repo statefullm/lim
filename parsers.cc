@@ -212,72 +212,73 @@ string extract_path_arg(const string& tool_call) {
 }
 
 // True when the cleaned form (quotes removed, whitespace-trimmed at the
-// edges -- strip_quotes_from_name's rule) of text[from, gt) equals
+// edges -- strip_quotes_from_name's rule) of text[from, close) equals
 // arg_name.  Exits at the first divergence, so a mismatch costs at most the
 // argument name's length (plus quotes interleaved in that span), never the
 // region's length.
-static bool param_name_matches(const string& text, size_t from, size_t gt, const string& arg_name) {
+static bool param_name_matches(const string& text, size_t from, size_t close, const string& arg_name) {
   auto ws_or_quote = [](char c) {
     return c == '"' || c == '\'' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
   };
   size_t i = from;
-  while (i < gt && ws_or_quote(text[i])) i++;  // leading edge
+  while (i < close && ws_or_quote(text[i])) i++;  // leading edge
   for (size_t j = 0; j < arg_name.size(); j++) {
     // Quotes are removable anywhere; any other non-matching char (including
     // inner whitespace, which the cleaned form keeps) fails.
-    while (i < gt && (text[i] == '"' || text[i] == '\'')) i++;
-    if (i >= gt || text[i] != arg_name[j]) return false;
+    while (i < close && (text[i] == '"' || text[i] == '\'')) i++;
+    if (i >= close || text[i] != arg_name[j]) return false;
     i++;
   }
-  while (i < gt && ws_or_quote(text[i])) i++;  // trailing edge
-  return i == gt;
+  while (i < close && ws_or_quote(text[i])) i++;  // trailing edge
+  return i == close;
 }
 
 // Find a parameter tag by name.  Accepts either the canonical form
-//   PARAM_STARTname>...PARAM_END
+//   PARAM_START + name + TAG_CLOSE ... PARAM_END
 // or a bare tag form (LLM occasionally emits this):
-//   <name>...PARAM_END
-// Sets 'content_begin' to the position just past the opening '>'.
+//   TAG_OPEN + name + TAG_CLOSE ... PARAM_END
+// Sets 'content_begin' to the position just past the opening TAG_CLOSE.
 // Returns true if found, false otherwise.
 //
 // O(n) per form: PARAM_START occurrences are found in order (the marker
-// cannot overlap itself -- '<' occurs only in its first byte -- so after a
-// mismatched occurrence the next one can start at the earliest right after
-// the current marker), and each occurrence's closing '>' comes from a
-// monotonically advancing cursor (the first '>' after a later search point
-// can never be before an earlier one), so every byte is scanned at most
+// cannot overlap itself -- TAG_OPEN occurs only in its first byte -- so after
+// a mismatched occurrence the next one can start at the earliest right after
+// the current marker), and each occurrence's closing TAG_CLOSE comes from a
+// monotonically advancing cursor (the first TAG_CLOSE after a later search
+// point can never be before an earlier one), so every byte is scanned at most
 // once and the name test early-exits on the first divergence.
 static bool find_param_tag(const string& tool_call, const string& arg_name, size_t& content_begin) {
-  // First pass: look for canonical PARAM_STARTname> form.
+  // First pass: look for canonical PARAM_START + name + TAG_CLOSE form.
   {
     const size_t ps_len = strlen(PARAM_START);
     size_t pos = 0;
-    size_t gt_cursor = string::npos;  // first '>' found so far (or none yet)
-    bool gt_exhausted = false;        // no '>' remains: all later names are empty
+    size_t close_cursor = string::npos;  // first TAG_CLOSE found so far (or none yet)
+    bool close_exhausted = false;        // no TAG_CLOSE remains: later names are empty
     while ((pos = tool_call.find(PARAM_START, pos)) != string::npos) {
       const size_t from = pos + ps_len;
-      size_t gt;
-      if (gt_exhausted) {
-        gt = string::npos;
-      } else if (gt_cursor != string::npos && gt_cursor >= from) {
-        // No '>' in [from, gt_cursor) (it was the first after an earlier
-        // point): gt_cursor is still this occurrence's first '>'.
-        gt = gt_cursor;
+      size_t close;
+      if (close_exhausted) {
+        close = string::npos;
+      } else if (close_cursor != string::npos && close_cursor >= from) {
+        // No TAG_CLOSE in [from, close_cursor) (it was the first after an
+        // earlier point): close_cursor is still this occurrence's first one.
+        close = close_cursor;
       } else {
-        gt = tool_call.find('>', from);
-        if (gt == string::npos) gt_exhausted = true;
-        gt_cursor = gt;
+        close = tool_call.find(TAG_CLOSE, from);
+        if (close == string::npos) close_exhausted = true;
+        close_cursor = close;
       }
-      if (gt != string::npos && param_name_matches(tool_call, from, gt, arg_name)) {
-        content_begin = gt + 1;
+      if (close != string::npos && param_name_matches(tool_call, from, close, arg_name)) {
+        content_begin = close + 1;
         return true;
       }
       pos += ps_len;
     }
   }
 
-  // Second pass: fall back to the bare <name> form (first occurrence).
-  const string bare_open = "<" + arg_name + ">";
+  // Second pass: fall back to the bare TAG_OPEN + name + TAG_CLOSE form
+  // (first occurrence).
+  const string bare_open = string(1, TAG_OPEN) + arg_name + TAG_CLOSE;
   const size_t pos = tool_call.find(bare_open);
   if (pos != string::npos) {
     content_begin = pos + bare_open.length();
@@ -295,13 +296,15 @@ bool param_present(const string& tool_call, const string& arg_name) {
   return find_param_tag(tool_call, arg_name, content_begin);
 }
 
-// Earliest bare parameter opening tag (<name> for any name in PARAM_NAMES)
-// at or after 'from'; sets 'tag_len' to the length of the tag found.
+// Earliest bare parameter opening tag (TAG_OPEN + name + TAG_CLOSE for any
+// name in PARAM_NAMES) at or after 'from'; sets 'tag_len' to the length of
+// the tag found.
 size_t find_bare_param_open(const string& text, size_t from, size_t& tag_len) {
   static const vector<string> tags = [] {
     vector<string> v;
     v.reserve(sizeof(PARAM_NAMES) / sizeof(PARAM_NAMES[0]));
-    for (const char* name : PARAM_NAMES) v.push_back(string("<") + name + ">");
+    for (const char* name : PARAM_NAMES)
+      v.push_back(string(1, TAG_OPEN) + name + TAG_CLOSE);
     return v;
   }();
   tag_len = 0;
@@ -317,9 +320,9 @@ size_t find_bare_param_open(const string& text, size_t from, size_t& tag_len) {
 }
 
 // Extract the raw parameter block: text between the opening tag
-// (canonical PARAM_START name> form or the bare-tag fallback) and the
-// closing PARAM_END, or through the end of the tool call if no PARAM_END
-// is present.  Returns "" if the parameter tag is not found.
+// (canonical PARAM_START + name + TAG_CLOSE form or the bare-tag fallback)
+// and the closing PARAM_END, or through the end of the tool call if no
+// PARAM_END is present.  Returns "" if the parameter tag is not found.
 static string extract_param_block(const string& tool_call, const string& arg_name) {
   size_t content_begin = 0;
   if (!find_param_tag(tool_call, arg_name, content_begin)) {
@@ -338,7 +341,7 @@ string extract_raw_arg_bounded(const string& tool_call, const string& arg_name) 
   return extract_param_block(tool_call, arg_name);
 }
 
-// Linear-time string parser for XML schema
+// Linear-time string parser for the parameter schema
 string extract_string_arg_bounded(const string& tool_call, const string& arg_name) {
   // Note: newlines are intentionally NOT truncated here (old/new, content,
   // command, and query values must keep exact whitespace).  For "path",
@@ -350,7 +353,7 @@ string extract_string_arg_bounded(const string& tool_call, const string& arg_nam
   return strip_quotes(extract_param_block(tool_call, arg_name));
 }
 
-// Linear-time array parser for XML schema (Comma separated).
+// Linear-time array parser for the parameter schema (Comma separated).
 // The read_files newline gate rejects values with internal newlines before
 // this runs, so the value is a single line (possibly with leading/trailing
 // whitespace or newlines), optionally wrapped in square brackets.  Items are
@@ -360,12 +363,6 @@ vector<string> extract_array_arg_bounded(const string& tool_call, const string& 
 
   string val = extract_param_block(tool_call, arg_name);
   if (val.empty()) return result;
-
-  // If the llm bleeds its schema (</<), truncate the parameter exactly at the bleed.
-  size_t bleed_pos = val.find("</<");
-  if (bleed_pos != string::npos) {
-    val = val.substr(0, bleed_pos);
-  }
 
   // --- Strip outer square brackets if present ---
   size_t first_bracket = val.find('[');

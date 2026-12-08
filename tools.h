@@ -17,17 +17,18 @@ struct ToolResult {
   bool is_mutating = false;  // Whether the tool modifies files
   bool recognized = true;  // Whether the tool name was recognized
   bool params_valid = true;  // Whether required parameters are present
-  bool malformed_xml = false;  // Structural XML issue (e.g., missing PARAM_END causing param bleed)
+  bool malformed_schema = false;  // Structural issue in the tool-call schema (e.g., missing PARAM_END causing param bleed)
   bool path_inferred = false;  // Path was auto-inferred from preceding search_file (never counts as malformed)
   bool high_attention = false;  // Edge-newline correction: feed as a plain user turn (operator channel), not [Tool Result]
-  std::string parsed_tool_name; // The tool name as extracted from the XML tag (for diagnostics)
+  std::string parsed_tool_name; // The tool name as extracted from the function tag (for diagnostics)
 };
 
 #include "session.h"
 
 bool param_has_newline(const std::string& s);
 ToolResult execute_tool_call(const std::string& tool_call, SessionState& state);
-// Lightweight validation: check if a raw tool call XML has a recognized name and all required params.
+// Lightweight validation: check that a raw tool call matches the schema --
+// a recognized name and all required params.
 // Does NOT execute the tool; returns true only if the call is structurally valid.
 bool validate_tool_call(const std::string& tool_call);
 

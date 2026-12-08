@@ -9,7 +9,7 @@
 // malformed closing tags, nested FUNC_START in content, and
 // FUNC_START/FUNC_END embedded within parameter values (ignored via the
 // in_parameter guard).  A parameter region opens with PARAM_START or the
-// bare <name> alias (PARAM_NAMES); PARAM_END is the only exit.
+// bare-tag alias (PARAM_NAMES); PARAM_END is the only exit.
 //
 // The full re-scan: O(text) per call.  For the per-token hot path use
 // ToolEndScanner, the incremental counterpart that processes only the
@@ -24,8 +24,7 @@ void repair_malformed_tool_end(std::string& text, size_t pos);
 // work across calls is O(total text) instead of O(text) per call.
 //
 // At every prefix, (tool_end(), in_parameter()) equals what
-// find_tool_end_robust returns when re-scanned over that prefix (verified by
-// the differential test test_tool_end.cc).
+// find_tool_end_robust returns when re-scanned over that prefix.
 //
 // The walk is a deterministic state machine over the marker event sequence
 // (FUNC_START/FUNC_END depth, in-parameter flag): generated_text_ only grows
@@ -35,11 +34,11 @@ void repair_malformed_tool_end(std::string& text, size_t pos);
 // token_generator.cc:
 //   1. Markers split across a token boundary: after each call the scan
 //      frontier is clamped to a tail window (longest marker minus one), so a
-//      partially present marker is still found once it completes.  A marker
-//      that is not yet complete must start inside that window, and no marker
-//      can start inside another marker's byte span ('<' occurs only in the
-//      first byte), so the clamped frontier never runs past a marker that
-//      can still complete.
+//      partially present marker is still found once it completes.  The
+//      longest marker bounds every marker, so one starting before that
+//      window already has its whole span in the text -- complete now, or
+//      never -- and the clamped frontier never runs past a marker that can
+//      still complete.
 //   2. The partial-FUNC_END fallback runs only while the main scan is
 //      exhausted (no complete marker events remain) -- exactly when the
 //      reference runs it -- and only needs to inspect the last

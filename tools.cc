@@ -98,7 +98,7 @@ static string edge_newline_warning(const string& value, const char* param_name, 
   if (value.size() > 1 && leading_nl > allowed_leading) {
     string head = value.substr(leading_nl);
     if (head.size() > 10) head = head.substr(0, 10) + "...";
-    string open_tag = string(PARAM_START) + param_name + ">";
+    string open_tag = string(PARAM_START) + param_name + TAG_CLOSE;
     edge_note("began", "begins", "leading", leading_nl, open_tag,
               "the value on the same line as " + open_tag,
               open_tag + string(leading_nl, '\n') + head);
@@ -163,15 +163,16 @@ static bool check_params(const string& tool_name, const string& tool_call) {
 }
 
 // Comma-separated list of parameter names in exact tag form
-// (e.g., "PARAM_START path>, PARAM_START old>, PARAM_START new>").  Showing the
-// actual tags -- not bare quoted names -- pins the PARAM_START ...> format the
-// model must reproduce, so the missing-parameter error leaves no room for
-// the model to invent a bare <new>-style tag.
+// (e.g., "PARAM_START + path + TAG_CLOSE, PARAM_START + old + TAG_CLOSE").
+// Showing the actual tags -- not bare quoted names -- pins the
+// PARAM_START + name + TAG_CLOSE format the model must reproduce, so the
+// missing-parameter error leaves no room for the model to invent a
+// bare-tag-style alias.
 static string format_param_list(const vector<string>& params) {
   string s;
   for (size_t i = 0; i < params.size(); i++) {
     if (i > 0) s += ", ";
-    s += string(PARAM_START) + params[i] + '>';
+    s += string(PARAM_START) + params[i] + TAG_CLOSE;
   }
   return s;
 }
@@ -233,7 +234,7 @@ bool validate_tool_call(const string& tool_call) {
   size_t ns = tool_call.find(FUNC_START);
   if (ns == string::npos) return false;
   ns += string(FUNC_START).length();
-  size_t ne = tool_call.find('>', ns);
+  size_t ne = tool_call.find(TAG_CLOSE, ns);
   if (ne == string::npos) return false;
 
   string raw_name = tool_call.substr(ns, ne - ns);
@@ -251,12 +252,12 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
   string display_result = "";
   string result = "";
   string tool_name = "";
-  // Mutable copy of the tool call XML, since we may need to inject params.
+  // Mutable copy of the tool call, since we may need to inject params.
   string tool_call = tool_call_in;
   size_t ns = tool_call.find(FUNC_START);
   if (ns != string::npos) {
     ns += string(FUNC_START).length();
-    size_t ne = tool_call.find('>', ns);
+    size_t ne = tool_call.find(TAG_CLOSE, ns);
     if (ne != string::npos) {
       tool_name = tool_call.substr(ns, ne - ns);
     }
@@ -269,14 +270,14 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
   if (stop_generation) { out.content = "[Tool interrupted by user]"; return out; }
 
   // If this is an edit_file call missing a path (canonical or bare form)
-  // but we just did a search_file, inject the inferred path into the XML
+  // but we just did a search_file, inject the inferred path into the call
   // before validation so check_params passes.
   bool path_inferred = false;
   if (tool_name == "edit_file" && !state.last_search_path.empty()) {
     if (!param_present(tool_call, "path")) {
-      size_t inject_at = tool_call.find('>', ns);
+      size_t inject_at = tool_call.find(TAG_CLOSE, ns);
       if (inject_at != string::npos) {
-        string injection = string(PARAM_START) + "path>" + state.last_search_path + PARAM_END;
+        string injection = string(PARAM_START) + "path" + TAG_CLOSE + state.last_search_path + PARAM_END;
         tool_call = tool_call.substr(0, inject_at + 1) + injection + tool_call.substr(inject_at + 1);
         path_inferred = true;
       }
@@ -321,7 +322,7 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
     // through the correction cycle instead of silently splitting it.
     string paths_raw = extract_raw_arg_bounded(tool_call, "paths");
     if (path_value_malformed(trim_chars(paths_raw, " \t\r\n"))) {
-      out.content = PATHS_NEWLINE_ERROR; out.is_error = true; out.malformed_xml = true; return out;
+      out.content = PATHS_NEWLINE_ERROR; out.is_error = true; out.malformed_schema = true; return out;
     }
     vector<string> paths = extract_array_arg_bounded(tool_call, "paths");
     if (!paths.empty()) {
@@ -401,7 +402,7 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
   } else if (tool_name == "search_file") {
     string path_raw = extract_string_arg_bounded(tool_call, "path");
     string path = trim_chars(path_raw, " \t\r\n");
-    if (path_value_malformed(path)) { out.content = PATH_NEWLINE_ERROR; out.is_error = true; out.malformed_xml = true; return out; }
+    if (path_value_malformed(path)) { out.content = PATH_NEWLINE_ERROR; out.is_error = true; out.malformed_schema = true; return out; }
     string text = extract_string_arg_bounded(tool_call, "text");
     // Numeric args: all whitespace is trimmable (strtol would skip it
     // anyway) -- trimming here keeps the diagnostic label tight
@@ -465,7 +466,7 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
   } else if (tool_name == "write_file") {
     string path_raw = extract_string_arg_bounded(tool_call, "path");
     string path = trim_chars(path_raw, " \t\r\n");
-    if (path_value_malformed(path)) { out.content = PATH_NEWLINE_ERROR; out.is_error = true; out.malformed_xml = true; return out; }
+    if (path_value_malformed(path)) { out.content = PATH_NEWLINE_ERROR; out.is_error = true; out.malformed_schema = true; return out; }
     string content = extract_string_arg_bounded(tool_call, "content");
     state.file_cache.erase(path);
     out.is_mutating = true;
@@ -499,7 +500,7 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
   } else if (tool_name == "edit_file") {
     string path_raw = extract_string_arg_bounded(tool_call, "path");
     string path = trim_chars(path_raw, " \t\r\n");
-    if (path_value_malformed(path)) { out.content = PATH_NEWLINE_ERROR; out.is_error = true; out.malformed_xml = true; return out; }
+    if (path_value_malformed(path)) { out.content = PATH_NEWLINE_ERROR; out.is_error = true; out.malformed_schema = true; return out; }
 
     string old_str = extract_string_arg_bounded(tool_call, "old");
     string new_str = extract_string_arg_bounded(tool_call, "new");

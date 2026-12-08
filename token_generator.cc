@@ -27,7 +27,6 @@ using namespace Tokens;
 // constants at compile time so the windows can never drift out of sync with
 // the markers they serve.
 static constexpr size_t FUNC_SEARCH_TAIL = 2 * std::strlen(FUNC_START);
-static constexpr size_t DOUBLE_OPEN_LEN  = std::strlen(DOUBLE_OPEN);
 
 // Forward declarations for functions defined in main.cc
 extern void diag(const string& msg, const char* color);
@@ -50,7 +49,7 @@ string escape_token_piece(const string& s) {
   return out;
 }
 
-// --- Helper to strip thinking and tool-call XML tags from a string ---
+// --- Helper to strip thinking and tool-call tags from a string ---
 void _strip_think_and_tool_tags(string& str) {
   static const vector<string> all_tags = {
     g_model_tokens.think_start, g_model_tokens.think_end,
@@ -470,7 +469,9 @@ TokenGenerator::Result TokenGenerator::generate() {
             message("\033[31m[System: Premature End-Of-Turn detected after polling timeout. Auto-recovering tags...]\033[0m\n");
             cout.flush();
           }
-          size_t trailing_slash = generated_text_.rfind("</");
+          // Drop a truncated closing tag (TAG_OPEN + '/') at the end before
+          // appending the forced one.
+          size_t trailing_slash = generated_text_.rfind(string(1, TAG_OPEN) + "/");
           if (trailing_slash != string::npos && trailing_slash > active_ts) {
             generated_text_.erase(trailing_slash);
           }
@@ -888,28 +889,6 @@ TokenGenerator::Result TokenGenerator::generate() {
 
     in_tool_call_stream_ = (tool_start_ != string::npos && tool_end_ == string::npos);
 
-    if (in_tool_call_stream_ && !in_parameter_ && generated_text_.length() >= DOUBLE_OPEN_LEN &&
-        generated_text_.compare(generated_text_.length() - DOUBLE_OPEN_LEN, DOUBLE_OPEN_LEN, DOUBLE_OPEN) == 0) {
-      // Canary probe: the recovery (forced close) still runs, but the
-      // probe is invisible -- the break rolls everything back anyway.
-      if (!canary_silent_) diag("System: Infinite slash loop detected. Auto-recovering...", "\033[31m");
-      size_t bad_pos = generated_text_.rfind(DOUBLE_OPEN);
-      if (bad_pos != string::npos && bad_pos > tool_start_) {
-        generated_text_.erase(bad_pos);
-      }
-      string forced_close = "\n" + string(FUNC_END) + "\n";
-      if (tool_end_ != string::npos) {
-        size_t exact_pos = generated_text_.find(FUNC_END, was_mid_tool_call_ ? 0 : tool_start_);
-        if (exact_pos == string::npos) {
-          repair_malformed_tool_end(generated_text_, tool_end_);
-          tool_end_ = generated_text_.find(FUNC_END, was_mid_tool_call_ ? 0 : tool_start_);
-        }
-      }
-      trigger_tool_execution_ = true;
-      if (!feed_token()) early_exit = true;
-      break;
-    }
-
     if (tool_end_ != string::npos) {
       // Truncate generated_text_ to the end of the tool call, discarding
       // any trailing garbage (e.g., ^L spam from spurious EOG recovery).
@@ -924,7 +903,7 @@ TokenGenerator::Result TokenGenerator::generate() {
     // (FUNC_START found) but no complete tool call has been found yet,
     // and we're NOT inside a parameter, the model may be generating garbage.
     // Outside parameters, tool call tags are just a few tokens.  If the
-    // threshold passes without PARAM_START (or its bare <name> alias) or
+    // threshold passes without PARAM_START (or its bare-tag alias) or
     // FUNC_END, something is broken.
     if (tool_call_outside_param_count_ >= outside_param_limit) {
       diag("System: Stuck generating tool call after " + std::to_string(tool_call_outside_param_count_) + " tokens outside parameters.", "\033[1;31m");

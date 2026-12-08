@@ -38,7 +38,7 @@ ToolExecutor::Result ToolExecutor::execute(
   Result result;
 
   // When resuming from a mid-tool-call interrupt, prepend the saved partial text
-  // so the extracted tool_call contains the complete XML including FUNC_START.
+  // so the extracted tool_call contains the complete call including FUNC_START.
   string full_gen = full_generated;
   if (!state.partial_tool_text.empty()) {
     full_gen = state.partial_tool_text + full_gen;
@@ -72,7 +72,7 @@ ToolExecutor::Result ToolExecutor::execute(
   if (!g_model_tokens.assistant_turn_start.text.empty()) strip_tags_vec.push_back(g_model_tokens.assistant_turn_start.text);
   if (!g_model_tokens.turn_end.text.empty()) strip_tags_vec.push_back(g_model_tokens.turn_end.text);
   // Also strip individual base tokens (<|im_end|>, <|eot_id|>, etc.) that can
-  // appear as spurious EOGs embedded inside XML tags and attributes.
+  // appear as spurious EOGs embedded inside tool-call tags and attributes.
   collect_base_turn_tokens(strip_tags_vec);
   // A turn token is a structural marker, never whitespace: some templates
   // (e.g. Mistral) use a bare space as the assistant-turn-start (the
@@ -107,26 +107,27 @@ ToolExecutor::Result ToolExecutor::execute(
   tool_out = execute_tool_call(tool_call, state);
 
   // Handle validation errors reported by the struct.
-  // Policy: STRUCTURALLY broken calls (unknown tool, or broken XML such as
-  // a missing PARAM_END causing param bleed) get a correction attempt --
-  // the main loop rolls back via the slot checkpoint (or, when the slot is
-  // stale after a non-lockstep MTP FUNC_START, re-decodes the suffix from
-  // the newest prompt checkpoint -- never a full-context re-decode), feeds
-  // the system prompt, lets the LLM generate a fix, then injects the good
-  // tool call cleanly.  Feeding the abort message and ejecting to the
-  // prompt happens only when this call's correction attempt is already
-  // spent, or when the correction itself fails (step 8b in the main loop).
+  // Policy: STRUCTURALLY broken calls (unknown tool, or a schema violation
+  // such as a missing PARAM_END causing param bleed) get a correction
+  // attempt -- the main loop rolls back via the slot checkpoint (or, when
+  // the slot is stale after a non-lockstep MTP FUNC_START, re-decodes the
+  // suffix from the newest prompt checkpoint -- never a full-context
+  // re-decode), feeds the system prompt, lets the LLM generate a fix, then
+  // injects the good tool call cleanly.  Feeding the abort message and
+  // ejecting to the prompt happens only when this call's correction attempt
+  // is already spent, or when the correction itself fails (step 8b in the
+  // main loop).
   // A MINOR validation error -- the call is recognized and structurally
   // well-formed but missing a required parameter -- first gets one quick
   // self-fix chance: execute_tool_call set a targeted error (tool name +
   // missing params + the tool's full required set) and it is fed back as
   // an ordinary tool result so the model re-issues the call complete.
-  // There is no broken XML to roll back, and a precise message avoids the
+  // There is no broken call to roll back, and a precise message avoids the
   // theory-spewing a vague "invalid tool call" invites.  Only when the
   // model's next tool call in this chain is AGAIN a minor validation
   // error does the call revert to the correction cycle above (or eject to
   // the prompt when that attempt is already spent).
-  bool structural_failure = !tool_out.recognized || tool_out.malformed_xml;
+  bool structural_failure = !tool_out.recognized || tool_out.malformed_schema;
   bool minor_failure = !structural_failure && !tool_out.params_valid;
 
   if (structural_failure || minor_failure) {
@@ -181,7 +182,7 @@ ToolExecutor::Result ToolExecutor::execute(
   // Feed the malformed-call abort message as a tool result (shared by the
   // mid-chain abort and the final no-continue abort paths).
   auto feed_abort = [&]() {
-    string abort_msg = "System Error: You are generating malformed tool calls. Your XML schema is incorrect. Stop and carefully review the required format. Do NOT wrap tool calls in markdown code blocks or other formatting.";
+    string abort_msg = "System Error: You are generating malformed tool calls. Your tool-call schema is incorrect. Stop and carefully review the required format. Do NOT wrap tool calls in markdown code blocks or other formatting.";
     vector<llama_token> abort_tokens = build_tool_result_turn(ctx, abort_msg);
     // build_tool_result_turn wraps: user_start + "[Tool Result]\n" + msg + turn_end + "\n" + assistant_start
     if (n_past + (int)abort_tokens.size() < (int)cparams.n_ctx) {

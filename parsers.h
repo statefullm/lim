@@ -22,7 +22,7 @@ void unescape_turn_tags(std::string& str);
 std::string strip_quotes(const std::string& s);
 
 // Strip quote characters and surrounding whitespace from a string (used for
-// forgiving tag-name matching: PARAM_START paths> -> paths).
+// forgiving tag-name matching: PARAM_START + "paths" + TAG_CLOSE -> paths).
 std::string strip_quotes_from_name(const std::string& s);
 
 // Trim leading/trailing characters that appear in 'chars'.
@@ -58,14 +58,15 @@ std::string extract_string_arg_bounded(const std::string& tool_call, const std::
 std::string extract_raw_arg_bounded(const std::string& tool_call, const std::string& arg_name);
 
 // Presence check shared by the validation gate (tools.cc): true when the
-// parameter opens in either accepted form -- canonical PARAM_STARTname> or
-// the bare <name> tag -- so the gate and the extractors apply the same
-// rule.  The value is still terminated by PARAM_END only.
+// parameter opens in either accepted form -- canonical PARAM_START + name +
+// TAG_CLOSE, or the bare TAG_OPEN + name + TAG_CLOSE tag -- so the gate and
+// the extractors apply the same rule.  The value is still terminated by
+// PARAM_END only.
 bool param_present(const std::string& tool_call, const std::string& arg_name);
 
-// Earliest bare parameter opening tag -- <name> for any name in
-// Tokens::PARAM_NAMES -- at or after 'from'; sets 'tag_len' to the tag's
-// length.  string::npos if none.  The streaming scanner uses it so it
+// Earliest bare parameter opening tag -- TAG_OPEN + name + TAG_CLOSE for any
+// name in Tokens::PARAM_NAMES -- at or after 'from'; sets 'tag_len' to the
+// tag's length.  string::npos if none.  The streaming scanner uses it so it
 // recognizes the same alias the gate and extractors accept.
 size_t find_bare_param_open(const std::string& text, size_t from, size_t& tag_len);
 

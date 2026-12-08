@@ -2007,7 +2007,7 @@ bool ChatSession::handle_tool_correction() {
     // If valid, roll back to checkpoint, inject good call, hand off to process_tool_call.
     if (gen_result_.has_tool_call && gen_result_.tool_start != string::npos && gen_result_.tool_end != string::npos) {
       // Extract and validate the corrected tool call before injecting it.
-      // The parser only checks for XML structure; we must verify the tool name
+      // The parser only checks the call's structure; we must verify the tool name
       // and parameters are actually correct to avoid injecting another bad call.
       string corr_text = gen_result_.text;
       size_t cs = gen_result_.tool_start;
@@ -2590,7 +2590,7 @@ static string tool_display_label(const string& name) {
 // call's first parameter value (the path for the file tools, the quoted query
 // for web_search).  This mirrors the format the live tool executor shows, minus
 // the runtime-only suffix (byte, match, change, or result counts), which is not
-// persisted in saves.  Searches from the LAST <function=...> so a tool call
+// persisted in saves.  Searches from the LAST FUNC_START so a tool call
 // merely discussed inside a thinking block (which precedes the real one in the
 // prose) is not picked up.  Returns the raw tool name and sets `display` to the
 // box text ("" when no tool call is present, or for exec_shell, whose box is the
@@ -2601,7 +2601,9 @@ static string summarize_tool_call(const string& response, string& display) {
   if (f == string::npos) return "";
   size_t call_end = response.find(FUNC_END, f);
   if (call_end == string::npos) call_end = response.length();
-  size_t name_end = response.find('>', f);
+  // TAG_CLOSE is also the first byte of FUNC_START, so search from just past
+  // the marker, never from the marker itself.
+  size_t name_end = response.find(TAG_CLOSE, f + strlen(FUNC_START));
   if (name_end == string::npos || name_end > call_end) return "";
   string name = trim_chars(
       response.substr(f + strlen(FUNC_START), name_end - (f + strlen(FUNC_START))),
@@ -2610,7 +2612,9 @@ static string summarize_tool_call(const string& response, string& display) {
   if (label.empty()) return name;  // exec_shell (box = output) or unknown tool
   // First parameter value: the path (file tools) or the query (web_search).
   size_t p = response.find(PARAM_START, f);
-  size_t key_end = (p != string::npos && p < call_end) ? response.find('>', p) : string::npos;
+  // past PARAM_START, same rule as above
+  size_t key_end = (p != string::npos && p < call_end)
+      ? response.find(TAG_CLOSE, p + strlen(PARAM_START)) : string::npos;
   size_t val_end = (key_end != string::npos) ? response.find(PARAM_END, key_end) : string::npos;
   if (key_end == string::npos || val_end == string::npos || val_end > call_end) {
     display = label;  // no first parameter: show the label alone
