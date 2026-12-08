@@ -67,7 +67,7 @@ static int max_poll_iters = 0;
 static int last_printed_eog = 0;
 
 TokenGenerator::TokenGenerator(llama_context* ctx, const llama_vocab* vocab,
-                               llama_sampler* smpl, llama_batch& batch,
+                               llama_sampler* smpl, common_batch& batch,
                                int& n_past, const llama_context_params& cparams,
                                double turn_timeout_sec, bool was_mid_tool_call,
                                int last_n_past, int& last_context,
@@ -303,7 +303,7 @@ TokenGenerator::Result TokenGenerator::generate() {
       break;
     }
 
-    if (batch_.n_tokens < 1) {
+    if (batch_.size() < 1) {
       diag("Error: no tokens in batch to sample from", "\033[31m");
       early_exit = true;
       break;
@@ -312,7 +312,7 @@ TokenGenerator::Result TokenGenerator::generate() {
     // this iteration samples a specific verify row (the bonus, sampled
     // after all drafts matched, sits at the last row -- same index as the
     // default).  Normal iterations sample the batch's last row as before.
-    const int mtp_sample_row = spec_in_progress_ ? spec_verify_row_ : batch_.n_tokens - 1;
+    const int mtp_sample_row = spec_in_progress_ ? spec_verify_row_ : batch_.size() - 1;
     llama_token next_token = llama_sampler_sample(smpl_, ctx_, mtp_sample_row);
 
     // Generation timing: record start on first sampled token, end on every sample.
@@ -350,8 +350,8 @@ TokenGenerator::Result TokenGenerator::generate() {
         return true;
       }
       if (out_tokens_) out_tokens_->push_back(next_token);
-      batch_.n_tokens = 0;
-      common_batch_add(batch_, next_token, n_past_++, {0}, true);
+      batch_.clear();
+      batch_.add(next_token, n_past_++, 0, true);
       if (!handle_llama_decode_error(ctx_, batch_)) {
         // The rejected batch wrote no rows: the KV (and the hybrid
         // recurrent state) are unchanged, so the synced n_past_ is
@@ -1175,10 +1175,10 @@ TokenGenerator::Result TokenGenerator::generate() {
       // like common_sampler_sample_and_accept_n.  One forward
       // evaluates every draft at once: the speculative speedup.
       spec_verify_pending_ = false;
-      batch_.n_tokens = 0;
+      batch_.clear();
       const int k = (int)spec_draft_.size();
       for (int i = 0; i < k; i++) {
-        common_batch_add(batch_, spec_draft_[i], n_past_ - 1 + i, {0}, true);
+        batch_.add(spec_draft_[i], n_past_ - 1 + i, 0, true);
       }
       if (!handle_llama_decode_error(ctx_, batch_)) {
         // Decode failed (KV exhausted or aborted): the verify cells
@@ -1203,7 +1203,7 @@ TokenGenerator::Result TokenGenerator::generate() {
           // so it is committed in the re-decoded prefix.
           diag("MTP: verify-abort rollback failed; regenerating KV cache", "\033[31m");
           if (spec_rollback_redecode()) {
-            batch_.n_tokens = 0;
+            batch_.clear();
           }
           if (g_mtp) g_mtp->note_round(1);
           spec_in_progress_ = false;
@@ -1214,12 +1214,12 @@ TokenGenerator::Result TokenGenerator::generate() {
           break;
         }
         if (llama_memory_seq_pos_max(llama_get_memory(ctx_), 0) >= n_past_ - 1) {
-          batch_.n_tokens = 1;
+          batch_.tokens.resize(1);
           if (g_mtp) g_mtp->note_round(1);
         } else {
           if (out_tokens_) out_tokens_->pop_back();
           n_past_--;
-          batch_.n_tokens = 0;
+          batch_.clear();
           if (g_mtp) g_mtp->note_round(0);
         }
         spec_in_progress_ = false;
@@ -1244,7 +1244,7 @@ TokenGenerator::Result TokenGenerator::generate() {
       spec_round_complete_pending_ = false;
       if (g_mtp) g_mtp->note_round(1 + spec_verify_rows_ + 1);
     } else if (!spec_in_progress_ && !spec_bonus_pending_ && !spec_verify_pending_ &&
-               batch_.n_tokens == 1 && g_mtp && g_mtp->can_draft()) {
+               batch_.size() == 1 && g_mtp && g_mtp->can_draft()) {
       // Set up the next round: draft the tokens right after the row
       // just fed (the mirror hook updated the mirror during that feed,
       // with MTP logits on the last row).
@@ -1313,8 +1313,8 @@ TokenGenerator::Result TokenGenerator::generate() {
       if (n_past_ > (int)kvmax + 1) {
         spec_verify_pending_ = false;
         spec_in_progress_ = false;
-        batch_.n_tokens = 0;
-        common_batch_add(batch_, spec_draft_[0], n_past_ - 1, {0}, true);
+        batch_.clear();
+        batch_.add(spec_draft_[0], n_past_ - 1, 0, true);
         if (!handle_llama_decode_error(ctx_, batch_)) {
           // The decode failed (KV exhausted or aborted): the batch may
           // have written d1's cell.  Roll it back (drops a partially
@@ -1362,7 +1362,7 @@ TokenGenerator::Result TokenGenerator::generate() {
         // longer exist: truncate the batch so a later /continue
         // samples the last valid row (its logits predict n_past_),
         // not a rolled-back row's stale logits.
-        batch_.n_tokens = spec_committed_verify_ + 1;
+        batch_.tokens.resize(spec_committed_verify_ + 1);
       }
     }
     if (g_mtp) {
@@ -1468,15 +1468,15 @@ bool TokenGenerator::spec_rollback_redecode() {
   const size_t n = out_tokens_->size();
   for (size_t i = 0; i < n; i += (size_t)cparams_.n_batch) {
     const size_t chunk = std::min((size_t)cparams_.n_batch, n - i);
-    batch_.n_tokens = 0;
+    batch_.clear();
     for (size_t j = 0; j < chunk; j++) {
-      common_batch_add(batch_, (*out_tokens_)[i + j], n_past_++, {0}, false);
+      batch_.add((*out_tokens_)[i + j], n_past_++, 0, false);
     }
     if (!handle_llama_decode_error(ctx_, batch_, "KV Cache Exhausted (MTP rollback re-decode).", true)) {
       sync_n_past(ctx_, n_past_);
       return false;
     }
-    batch_.n_tokens = 0;
+    batch_.clear();
   }
   const bool ok = (n_past_ == (int)n);
   // Success path only: the prefix was fully rebuilt, so the caller's

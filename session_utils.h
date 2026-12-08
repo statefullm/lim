@@ -2,6 +2,7 @@
 #define SESSION_UTILS_H
 
 #include "llama.h"
+#include "common.h"
 #include <string>
 #include <vector>
 #include <sstream>
@@ -106,7 +107,7 @@ std::string get_git_head_sha();
 // both stay consistent (skipped if it does not fit in the remaining context).
 // n_batch bounds the decode chunks. Returns true if there was a mismatch.
 bool check_git_head_on_restore(const std::string& saved_sha,
-                               llama_context* ctx, llama_batch& batch, int& n_past,
+                               llama_context* ctx, common_batch& batch, int& n_past,
                                std::vector<llama_token>& restored_tokens, int n_batch);
 
 // Print a session-restored diagnostic (with optional git SHA)

@@ -207,14 +207,8 @@ MtpSpeculator* MtpSpeculator::create(llama_context* ctx_main, llama_model* model
   llama_sampler_chain_add(self->mtp_smpl_, llama_sampler_init_top_k(10));
   llama_sampler_chain_add(self->mtp_smpl_, llama_sampler_init_greedy());
 
-  // Dual token+embd batch (llama_batch_init allocates only one of the two).
-  self->mtp_batch_ = llama_batch_init(self->n_batch_mtp_, self->n_embd_, 1);
-  self->mtp_batch_.token = (llama_token*)std::malloc(sizeof(llama_token) * (size_t)self->n_batch_mtp_);
-  if (self->mtp_batch_.token == nullptr) {
-    diag("MTP: batch allocation failed -- MTP disabled", "\033[33m");
-    delete self;
-    return nullptr;
-  }
+  // Dual token+state batch (the reference uses a single common_batch).
+  self->mtp_batch_ = std::make_unique<common_batch>(self->ctx_dft_);
 
   self->valid_ = true;
   diag("MTP: speculative decoding enabled (draft=" + std::to_string(draft_len) +
@@ -225,19 +219,14 @@ MtpSpeculator* MtpSpeculator::create(llama_context* ctx_main, llama_model* model
 }
 
 MtpSpeculator::~MtpSpeculator() {
-  // The token array was malloc'd by us (llama_batch_init allocates only one
-  // of token/embd); free it before llama_batch_free would free it again.
-  if (mtp_batch_.token != nullptr) {
-    std::free(mtp_batch_.token);
-    mtp_batch_.token = nullptr;
-  }
-  llama_batch_free(mtp_batch_);
+  // The batch and its token/state storage are owned by mtp_batch_ (RAII).
+  mtp_batch_.reset();
   if (mtp_smpl_) llama_sampler_free(mtp_smpl_);
   if (ctx_dft_) llama_free(ctx_dft_);
 }
 
-void MtpSpeculator::process(const llama_batch& batch) {
-  if (!valid_ || batch.n_tokens <= 0 || batch.token == nullptr || batch.embd != nullptr) {
+void MtpSpeculator::process(const common_batch& batch) {
+  if (!valid_ || batch.size() <= 0 || !batch.has_token()) {
     return;
   }
   const float* h = llama_get_embeddings_nextn(ctx_main_);
@@ -246,8 +235,7 @@ void MtpSpeculator::process(const llama_batch& batch) {
     return;
   }
 
-  const size_t row_bytes = (size_t)n_embd_ * sizeof(float);
-  const int n = batch.n_tokens;
+  const int n = batch.size();
 
   // Position guard: the mirror KV requires strictly-increasing positions
   // (a new row must start after the mirror's current max, X < Y; a
@@ -268,9 +256,9 @@ void MtpSpeculator::process(const llama_batch& batch) {
   // (The guard runs once, before the chunked loop, on the whole batch's min
   // position, so it holds for the first row of every chunk.)
   {
-    llama_pos batch_min_pos = batch.pos[0];
+    llama_pos batch_min_pos = batch.tokens[0].pos[0];
     for (int i = 1; i < n; i++) {
-      if (batch.pos[i] < batch_min_pos) batch_min_pos = batch.pos[i];
+      if (batch.tokens[i].pos[0] < batch_min_pos) batch_min_pos = batch.tokens[i].pos[0];
     }
     if (batch_min_pos <= llama_memory_seq_pos_max(llama_get_memory(ctx_dft_), 0)) {
       if (!llama_memory_seq_rm(llama_get_memory(ctx_dft_), 0, batch_min_pos, -1)) {
@@ -283,17 +271,17 @@ void MtpSpeculator::process(const llama_batch& batch) {
     origin_has_logits_ = false;
   for (int start = 0; start < n; start += n_batch_mtp_) {
     const int chunk = std::min(n_batch_mtp_, n - start);
-    common_batch_clear(mtp_batch_);
+    mtp_batch_->clear();
     for (int i = 0; i < chunk; i++) {
       const int g = start + i;
       const bool is_last = (g == n - 1);
-      common_batch_add(mtp_batch_, batch.token[g], batch.pos[g], {0}, is_last);
-      // Mirror cell (x_g, h_{g-1}): the embd is the main hidden state of the
+      // Mirror cell (x_g, h_{g-1}): the state is the main hidden state of the
       // previous row (pending_h_ for the very first row of the context).
       const float* embd = (g == 0) ? pending_h_.data() : h + (size_t)(g - 1) * n_embd_;
-      std::memcpy(mtp_batch_.embd + (size_t)i * n_embd_, embd, row_bytes);
+      const int32_t idx = mtp_batch_->add(batch.tokens[g].id, batch.tokens[g].pos[0], 0, is_last);
+      mtp_batch_->set_embd_state(idx, { embd, 1, (size_t)n_embd_ });
     }
-    const int rc = llama_decode(ctx_dft_, mtp_batch_);
+    const int rc = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, mtp_batch_->get());
     if (rc != 0) {
       invalidate("MTP mirror decode failed (rc=" + std::to_string(rc) + ")");
       return;
@@ -301,7 +289,7 @@ void MtpSpeculator::process(const llama_batch& batch) {
     if (start + chunk == n) {
       // The last main row carries MTP logits: the draft's first proposal is
       // sampled from this existing mirror row with no extra decode.
-      origin_row_idx_ = mtp_batch_.n_tokens - 1;
+      origin_row_idx_ = chunk - 1;
       origin_has_logits_ = true;
       const float* mh = llama_get_embeddings_nextn_ith(ctx_dft_, origin_row_idx_);
       if (mh) mtp_h_last_.assign(mh, mh + n_embd_);
@@ -316,8 +304,8 @@ void MtpSpeculator::process(const llama_batch& batch) {
   mtp_last_embd_.assign(h_prev, h_prev + n_embd_);
   pending_h_.assign(h_last, h_last + n_embd_);
 
-  mirror_pos_ = batch.pos[n - 1];
-  last_token_ = batch.token[n - 1];
+  mirror_pos_ = batch.tokens[n - 1].pos[0];
+  last_token_ = batch.tokens[n - 1].id;
 }
 
 void MtpSpeculator::clear() {
@@ -396,7 +384,6 @@ std::vector<llama_token> MtpSpeculator::draft() {
   if (!can_draft()) return out;
 
   llama_sampler_reset(mtp_smpl_);
-  const size_t row_bytes = (size_t)n_embd_ * sizeof(float);
   std::vector<float> hrow;
   hrow.reserve((size_t)n_embd_);
 
@@ -409,15 +396,15 @@ std::vector<llama_token> MtpSpeculator::draft() {
   } else {
     // Rare fallback: the origin row has no logits (e.g. the round was aborted
     // mid-verify).  Re-decode that one mirror row (identical cell content).
-    common_batch_clear(mtp_batch_);
-    common_batch_add(mtp_batch_, last_token_, mirror_pos_, {0}, true);
-    std::memcpy(mtp_batch_.embd, mtp_last_embd_.data(), row_bytes);
-    if (llama_decode(ctx_dft_, mtp_batch_) != 0) {
+    mtp_batch_->clear();
+    const int32_t idx = mtp_batch_->add(last_token_, mirror_pos_, 0, true);
+    mtp_batch_->set_embd_state(idx, { mtp_last_embd_.data(), 1, (size_t)n_embd_ });
+    if (llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, mtp_batch_->get()) != 0) {
       invalidate("MTP origin re-decode failed");
       return out;
     }
-    d = llama_sampler_sample(mtp_smpl_, ctx_dft_, mtp_batch_.n_tokens - 1);
-    const float* mh = llama_get_embeddings_nextn_ith(ctx_dft_, mtp_batch_.n_tokens - 1);
+    d = llama_sampler_sample(mtp_smpl_, ctx_dft_, 0);
+    const float* mh = llama_get_embeddings_nextn_ith(ctx_dft_, 0);
     if (mh) hrow.assign(mh, mh + n_embd_);
   }
 
@@ -432,15 +419,15 @@ std::vector<llama_token> MtpSpeculator::draft() {
   // previous chain row (its input is the previous chain row's MTP output).
   llama_pos pos = mirror_pos_ + 1;
   for (int j = 1; j < draft_len_; j++) {
-    common_batch_clear(mtp_batch_);
-    common_batch_add(mtp_batch_, d, pos, {0}, true);
-    std::memcpy(mtp_batch_.embd, hrow.data(), row_bytes);
-    if (llama_decode(ctx_dft_, mtp_batch_) != 0) {
+    mtp_batch_->clear();
+    const int32_t idx = mtp_batch_->add(d, pos, 0, true);
+    mtp_batch_->set_embd_state(idx, { hrow.data(), 1, (size_t)n_embd_ });
+    if (llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, mtp_batch_->get()) != 0) {
       invalidate("MTP draft chain decode failed");
       return {};
     }
-    llama_token d2 = llama_sampler_sample(mtp_smpl_, ctx_dft_, mtp_batch_.n_tokens - 1);
-    const float* mh = llama_get_embeddings_nextn_ith(ctx_dft_, mtp_batch_.n_tokens - 1);
+    llama_token d2 = llama_sampler_sample(mtp_smpl_, ctx_dft_, 0);
+    const float* mh = llama_get_embeddings_nextn_ith(ctx_dft_, 0);
     if (d2 == LLAMA_TOKEN_NULL || !mh) {
       invalidate("MTP draft chain sampling failed");
       return {};

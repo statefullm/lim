@@ -657,7 +657,7 @@ int main(int argc, char ** argv) {
         if (!mtp_use_sidecar) {
           // Embedded MTP: same model file, draft shares weights. Measure as extra.
           const common_fit_extra_model extra_mtp = {
-            /*.path_model   =*/ argv[1],
+            /*.paths_model  =*/ { argv[1] },
             /*.mparams      =*/ &mparams_mtp,
             /*.cparams      =*/ &cparams_mtp,
             /*.shares_model =*/ true,
@@ -683,7 +683,7 @@ int main(int argc, char ** argv) {
       }
 
       common_params_fit_status fit_status = common_fit_params(
-        argv[1], &mparams, &cparams,
+        { argv[1] }, &mparams, &cparams,
         tensor_split.data(),
         tensor_buft_overrides.data(),
         margins.data(),
@@ -840,15 +840,15 @@ int main(int argc, char ** argv) {
   llama_sampler_chain_add(smpl, llama_sampler_init_temp_ext(temperature, 0.0f, 1.0f));
   llama_sampler_chain_add(smpl, llama_sampler_init_dist(seed));
 
-  llama_batch batch = llama_batch_init(cparams.n_batch, 0, 1);
+  common_batch batch(ctx);
   int n_past = 0;
 
   // Feed system prompt tokens into KV cache.
   // (CLI restore: the injected /load command re-seeds the cache from the
   // save file, so the system prompt decode here is simply discarded.)
-  batch.n_tokens = 0;
+  batch.clear();
   for (size_t i = 0; i < (int)system_tokens.size(); i++) {
-    common_batch_add(batch, system_tokens[i], n_past++, {0}, (i == (int)system_tokens.size() - 1));
+    batch.add(system_tokens[i], n_past++, 0, (i == (int)system_tokens.size() - 1));
     if (is_debug && token_log.is_open()) {
       string piece = common_token_to_piece(ctx, system_tokens[i]);
       token_log << "FEED SYSTEM_PROMPT_INIT " << system_tokens[i] << " \"" << escape_token_piece(piece) << "\"\n";

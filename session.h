@@ -105,7 +105,7 @@ bool run_chat_session(
   llama_context* ctx,
   const llama_vocab* vocab,
   llama_sampler* smpl,
-  llama_batch& batch,
+  common_batch& batch,
   int& n_past,
   const llama_context_params& cparams,
 

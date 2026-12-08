@@ -292,7 +292,7 @@ public:
     llama_context* ctx,
     const llama_vocab* vocab,
     llama_sampler* smpl,
-    llama_batch& batch,
+    common_batch& batch,
     int& n_past,
     const llama_context_params& cparams,
     const vector<llama_token>& system_tokens,
@@ -938,7 +938,7 @@ private:
   // available on hybrid models (their recurrent state cannot be rolled
   // back beyond the n_rs_seq window without a checkpoint).
   bool feed_tokens_impl(const vector<llama_token>& toks) {
-    batch_.n_tokens = 0;
+    batch_.clear();
     auto feed_start = chrono::high_resolution_clock::now();
     int n_past_feed_start = n_past_;
     bool failed = false;
@@ -947,17 +947,17 @@ private:
         failed = true;
         break;
       }
-      common_batch_add(batch_, toks[i], n_past_++, {0}, (i == (int)toks.size() - 1));
-      if (batch_.n_tokens == (int)cparams_.n_batch && i != (int)toks.size() - 1) {
+      batch_.add(toks[i], n_past_++, 0, (i == (int)toks.size() - 1));
+      if (batch_.size() == (int)cparams_.n_batch && i != (int)toks.size() - 1) {
         if (!handle_llama_decode_error(ctx_, batch_)) {
           failed = true;
           break;
         }
-        batch_.n_tokens = 0;
+        batch_.clear();
         stream_feed_progress(feed_start, n_past_feed_start);
       }
     }
-    if (!failed && batch_.n_tokens > 0) {
+    if (!failed && batch_.size() > 0) {
       if (!handle_llama_decode_error(ctx_, batch_, "KV Cache Exhausted. Type '/clear' to reset.", false)) {
         failed = true;
       } else {
@@ -1130,7 +1130,7 @@ private:
   llama_context* ctx_;
   const llama_vocab* vocab_;
   llama_sampler* smpl_;
-  llama_batch& batch_;
+  common_batch& batch_;
   int& n_past_;
   const llama_context_params& cparams_;
   vector<llama_token> system_tokens_;
@@ -3047,9 +3047,9 @@ RestoreStatus ChatSession::perform_restore(const string& rpath_in) {
           restored_checkpoints[cp_restore_idx].n_past < i + chunk) {
         chunk = restored_checkpoints[cp_restore_idx].n_past - i;
       }
-      batch_.n_tokens = 0;
+      batch_.clear();
       for (int j = 0; j < chunk; j++) {
-        common_batch_add(batch_, restored_tokens[i + j], n_past_, {0}, (i + j == (int)restored_tokens.size() - 1));
+        batch_.add(restored_tokens[i + j], n_past_, 0, (i + j == (int)restored_tokens.size() - 1));
         n_past_++;
       }
       // should_break=true: KV exhaustion (ret 1) and aborts
@@ -4529,7 +4529,7 @@ bool run_chat_session(
   llama_context* ctx,
   const llama_vocab* vocab,
   llama_sampler* smpl,
-  llama_batch& batch,
+  common_batch& batch,
   int& n_past,
   const llama_context_params& cparams,
   const vector<llama_token>& system_tokens,

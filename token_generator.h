@@ -87,7 +87,7 @@ public:
   };
 
   TokenGenerator(llama_context* ctx, const llama_vocab* vocab,
-                 llama_sampler* smpl, llama_batch& batch,
+                 llama_sampler* smpl, common_batch& batch,
                  int& n_past, const llama_context_params& cparams,
                  double turn_timeout_sec, bool was_mid_tool_call,
                  int last_n_past, int& last_context,
@@ -105,7 +105,7 @@ private:
   llama_context* ctx_;
   const llama_vocab* vocab_;
   llama_sampler* smpl_;
-  llama_batch& batch_;
+  common_batch& batch_;
   int& n_past_;
   // Context position at the previous 90% check (the "old" side of the
   // crossing test).  Session-owned so it survives across the generations of

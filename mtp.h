@@ -50,8 +50,10 @@
 //     self-heals without explicit rollback.
 
 #include "llama.h"
+#include "common.h"
 #include <string>
 #include <vector>
+#include <memory>
 
 class MtpSpeculator {
 public:
@@ -92,7 +94,7 @@ public:
   // Mirror hook: extend the mirror with the rows of a main-context decode.
   // No-op when invalid.  On MTP decode failure the speculator invalidates
   // itself (falls back to normal decoding).
-  void process(const llama_batch& batch);
+  void process(const common_batch& batch);
 
   // Clear the mirror (main context was cleared).  Re-arms the speculator:
   // the mirror rebuilds from the next main decode.
@@ -153,7 +155,7 @@ private:
   llama_context* ctx_main_ = nullptr;
   llama_context* ctx_dft_ = nullptr;
   llama_sampler* mtp_smpl_ = nullptr;   // top-k(10) proposal chain
-  llama_batch mtp_batch_ = {};          // dual token+embd batch (like the reference)
+  std::unique_ptr<common_batch> mtp_batch_;  // dual token+state batch (like the reference)
 
   int32_t n_embd_ = 0;
   int draft_len_ = 4;

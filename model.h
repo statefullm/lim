@@ -2,6 +2,7 @@
 #define MODEL_H
 
 #include "llama.h"
+#include "common.h"
 #include <string>
 #include <vector>
 
@@ -126,7 +127,7 @@ std::vector<llama_token> build_user_turn_safe(llama_context *ctx, const std::str
 std::string build_tool_result_turn_text(const std::string &tool_output);
 
 // --- Decode Error Handling ---
-bool handle_llama_decode_error(llama_context *ctx, llama_batch batch, const char* error_msg = "KV Cache Exhausted. Type 'clear' to reset.", bool should_break = true);
+bool handle_llama_decode_error(llama_context *ctx, common_batch& batch, const char* error_msg = "KV Cache Exhausted. Type 'clear' to reset.", bool should_break = true);
 void sync_n_past(llama_context *ctx, int &n_past);
 
 // --- Log Callbacks ---

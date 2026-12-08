@@ -226,7 +226,7 @@ std::string get_git_head_sha() {
 // the model actually sees the note and the cache/token tracker stay in sync.
 // Returns true if there was a mismatch.
 bool check_git_head_on_restore(const std::string& saved_sha,
-                               llama_context* ctx, llama_batch& batch, int& n_past,
+                               llama_context* ctx, common_batch& batch, int& n_past,
                                std::vector<llama_token>& restored_tokens, int n_batch) {
   if (saved_sha.empty()) return false;
 
@@ -258,9 +258,9 @@ bool check_git_head_on_restore(const std::string& saved_sha,
   for (int i = 0; i < (int)git_msg.size() && ok; i += n_batch) {
     int chunk = std::min(n_batch, (int)git_msg.size() - i);
     if (chunk <= 0) break;
-    batch.n_tokens = 0;
+    batch.clear();
     for (int j = 0; j < chunk; j++) {
-      common_batch_add(batch, git_msg[i + j], n_past + j, {0}, (i + j == (int)git_msg.size() - 1));
+      batch.add(git_msg[i + j], n_past + j, 0, (i + j == (int)git_msg.size() - 1));
     }
     n_past += chunk;
     // Decode through handle_llama_decode_error (not a raw llama_decode) so the

@@ -604,8 +604,8 @@ vector<llama_token> build_tool_result_turn(llama_context *ctx, const string &too
 
 // --- Decode Error Handling ---
 
-bool handle_llama_decode_error(llama_context *ctx, llama_batch batch, const char* error_msg, bool should_break) {
-  int ret = llama_decode(ctx, batch);
+bool handle_llama_decode_error(llama_context *ctx, common_batch& batch, const char* error_msg, bool should_break) {
+  int ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
   if (ret < -1) {
     diag(error_msg, "\033[31m");
     return false;
