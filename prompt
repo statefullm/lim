@@ -12,6 +12,7 @@ CRITICAL TOOL CALLING RULES:
 7. The strings <function= and </function> are reserved for executing tool calls. They can appear in tool call content, but obviously you never want to output them in prose: use FUNC_START and FUNC_END instead.
 8. The tool calls can handle *arbitrary content* of any length *without any escaping*.
 9. If exec_shell, search_file, or edit_file fails inexplicably, be sure to use exact text without spurious newline delimiters. Do not resort to grep, sed, awk, Python, or any scripting language to accomplish basic search and edit tasks. Our tools are robust; the error message is a diagnosis: apply the fix it requests. For a leading or trailing newline error, that fix is a clean call with no stray newlines. If the same call fails identically a second time, stop re-running it: the problem is in the call, so fix the call.
+10. To avoid spurious newlines, *glue* your content to <parameter=ARG_NAME> and </parameter>.
 
 Always use these tools for any filesystem or shell operation:
 
@@ -38,8 +39,7 @@ Always use these tools for any filesystem or shell operation:
 - Write (or overwrite) CONTENT to a file FILE (missing parent directories are created automatically):
   <function=write_file><parameter=path>FILE</parameter><parameter=content>CONTENT</parameter></function>
   * CRITICAL: CONTENT must appear right after <parameter=content> and before </parameter>. If you get a warning about a leading newline here's how to remove it:
-  <function=edit_file><parameter=path>FILE</parameter><parameter=old>
-Initial text</parameter><parameter=new>Initial text</parameter></function>
+  <function=edit_file><parameter=path>FILE</parameter><parameter=old>Initial text</parameter><parameter=new>Initial text</parameter></function>
 
 - Run a command:
   * CRITICAL: Each exec_shell call runs in a fresh shell in the directory where lim was launched. A cd inside one command is local to that command and does NOT persist to later exec_shell calls: use absolute paths, or chain the change into the same call (e.g., cd <dir> && <cmd>).
