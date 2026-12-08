@@ -6,7 +6,7 @@
 [subrepo]
 	remote = https://github.com/ggerganov/llama.cpp.git
 	branch = master
-	commit = 0bec16e3880a148a7fc3887cdf71f81c547aff7a
-	parent = 708c3f4bb9643c288736ac54d7cae6476a404e93
+	commit = 218c576c89c83293a58d2d6169a93c0ec39c8b1a
+	parent = f2ac7a3b25c396a7e25187d7020f2a7d747d5bbb
 	method = merge
 	cmdver = 0.4.9

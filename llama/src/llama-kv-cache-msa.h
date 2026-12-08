@@ -15,6 +15,7 @@ class llama_kv_cache_msa : public llama_memory_i {
 public:
     llama_kv_cache_msa(
             const llama_model & model,
+                         bool   no_alloc,
                     ggml_type   type_k,
                     ggml_type   type_v,
                          bool   v_trans,
@@ -22,7 +23,6 @@ public:
                          bool   unified,
                      uint32_t   kv_size,
                      uint32_t   n_seq_max,
-                     uint32_t   n_pad,
                      uint32_t   n_swa,
                llama_swa_type   swa_type,
         const layer_filter_cb & filter,
@@ -62,19 +62,11 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
-    // Recurrent state checkpointing (no-op for pure attention models)
-    void rs_checkpoint_save     (llama_seq_id seq_id) override { GGML_UNUSED(seq_id); }
-    void rs_checkpoint_overwrite(llama_seq_id seq_id, uint32_t checkpoint_idx) override { GGML_UNUSED(seq_id); GGML_UNUSED(checkpoint_idx); }
-    void rs_checkpoint_restore  (llama_seq_id seq_id, uint32_t checkpoint_idx) override { GGML_UNUSED(seq_id); GGML_UNUSED(checkpoint_idx); }
-    void rs_checkpoint_prune    (llama_seq_id seq_id, uint32_t keep_idx) override { GGML_UNUSED(seq_id); GGML_UNUSED(keep_idx); }
-    void rs_checkpoint_pop      (llama_seq_id seq_id) override { GGML_UNUSED(seq_id); }
-
     // llama_kv_cache_msa specific API
 
     llama_kv_cache * get_base() const;
     llama_kv_cache * get_idx () const;
 
-    uint32_t       get_n_pad()    const { return n_pad; }
     uint32_t       get_n_seq_max() const { return n_seq_max; }
     uint32_t       get_n_swa()    const { return n_swa; }
     llama_swa_type get_swa_type() const { return swa_type; }
@@ -85,7 +77,6 @@ private:
 
     const uint32_t n_stream  = 1;
     const uint32_t n_seq_max = 1;
-    const uint32_t n_pad     = 1;
 
     const uint32_t       n_swa    = 0;
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;

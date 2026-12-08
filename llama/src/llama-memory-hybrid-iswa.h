@@ -20,6 +20,7 @@ class llama_memory_hybrid_iswa : public llama_memory_i {
 public:
     llama_memory_hybrid_iswa(
         const llama_model & model,
+                      bool   no_alloc,
                             /* attn */
                 ggml_type   type_k,
                 ggml_type   type_v,
@@ -27,7 +28,6 @@ public:
                      bool   swa_full,
                  uint32_t   kv_size,
                  uint32_t   n_ubatch,
-                 uint32_t   n_pad,
                             /* recurrent */
                 ggml_type   type_r,
                 ggml_type   type_s,
@@ -75,13 +75,6 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
-
-    // Recurrent state checkpointing (pass-through to mem_recr)
-    void rs_checkpoint_save     (llama_seq_id seq_id) override { mem_recr->rs_checkpoint_save(seq_id); }
-    void rs_checkpoint_overwrite(llama_seq_id seq_id, uint32_t checkpoint_idx) override { mem_recr->rs_checkpoint_overwrite(seq_id, checkpoint_idx); }
-    void rs_checkpoint_restore  (llama_seq_id seq_id, uint32_t checkpoint_idx) override { mem_recr->rs_checkpoint_restore(seq_id, checkpoint_idx); }
-    void rs_checkpoint_prune    (llama_seq_id seq_id, uint32_t keep_idx) override { mem_recr->rs_checkpoint_prune(seq_id, keep_idx); }
-    void rs_checkpoint_pop      (llama_seq_id seq_id) override { mem_recr->rs_checkpoint_pop(seq_id); }
 
     //
     // llama_memory_hybrid_iswa specific API
