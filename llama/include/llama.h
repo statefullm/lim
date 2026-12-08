@@ -848,6 +848,45 @@ extern "C" {
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
     //
+    // Recurrent state checkpointing (no-op for pure attention models)
+    //
+
+    // Push current R/S state onto a per-seq stack.
+    LLAMA_API void llama_memory_rs_checkpoint_save(
+            llama_memory_t mem,
+              llama_seq_id seq_id);
+
+    // Overwrite an existing checkpoint at a specific stack index in place
+    // (avoids push/pop churn for ephemeral checkpoints like tool-correction).
+    LLAMA_API void llama_memory_rs_checkpoint_overwrite(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                     uint32_t checkpoint_idx);
+
+    // Restore from a specific stack index (0 = first saved).  Arms a single
+    // full-distance rollback on the recurrent cache: the next
+    // llama_memory_seq_rm to exactly the restored position succeeds beyond
+    // the n_rs_seq snapshot window (plane 0 already holds the correct state).
+    // The arming expires if a decode advances the sequence first (the
+    // restored state is then consumed); any other rollback target must fail
+    // and let the caller re-decode.
+    LLAMA_API void llama_memory_rs_checkpoint_restore(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                     uint32_t checkpoint_idx);
+
+    // Discard checkpoints beyond keep_idx (0-based).
+    LLAMA_API void llama_memory_rs_checkpoint_prune(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                     uint32_t keep_idx);
+
+    // Pop the most recent checkpoint from the stack.
+    LLAMA_API void llama_memory_rs_checkpoint_pop(
+            llama_memory_t mem,
+              llama_seq_id seq_id);
+
+    //
     // State / sessions
     //
 

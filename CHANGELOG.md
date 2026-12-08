@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Build & environment
+
+- llama.cpp subrepo pulled to upstream `218c576c8`. Re-based `llama-checkpoint.patch` (recurrent-state checkpointing, required by LIM) against the new upstream so it applies cleanly. Dropped the other three bundled patches: `llama-utf8.patch` (the above-U+10FFFF 4-byte fix is now in upstream, including the overlong check) and `llama-pr28243.patch` (qwen4exp MTP graph support is now in upstream natively, and LIM's MTP uses only the generic nextn APIs). `llama-fattn-q80.patch` (native Q8_0 K/V dequant in the CUDA fattn MMA_F16 kernel) could not be re-based: upstream rewrote that kernel to be F16-only, so Q8_0 K/V falls back to an F16 pre-conversion until the optimization is re-implemented.
+
 ## v0.1.2 -- 2026-09-27
 
 Release notes relative to v0.1.1.

@@ -1,8 +1,8 @@
 diff --git a/llama/include/llama.h b/llama/include/llama.h
-index 3ab935939c6d183e5862aba93f346691e658403b..6e2910efb1cc830ba9c131558c82c6119f392a38 100644
+index 893602b1f..36637852f 100644
 --- a/llama/include/llama.h
 +++ b/llama/include/llama.h
-@@ -804,6 +804,45 @@ extern "C" {
+@@ -847,6 +847,45 @@ extern "C" {
      // Check if the memory supports shifting
      LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
  
@@ -49,10 +49,10 @@ index 3ab935939c6d183e5862aba93f346691e658403b..6e2910efb1cc830ba9c131558c82c611
      // State / sessions
      //
 diff --git a/llama/src/llama-context.cpp b/llama/src/llama-context.cpp
-index 6334f3ccab304749bbf7b51362dee7c9348771d7..c20e8cfa5409501a15a04e92df1e1b909aacb239 100644
+index 4485e4436..1cb06d330 100644
 --- a/llama/src/llama-context.cpp
 +++ b/llama/src/llama-context.cpp
-@@ -4116,6 +4116,28 @@ bool llama_memory_can_shift(llama_memory_t mem) {
+@@ -5021,6 +5021,28 @@ bool llama_memory_can_shift(llama_memory_t mem) {
      return mem->get_can_shift();
  }
  
@@ -80,9 +80,9 @@ index 6334f3ccab304749bbf7b51362dee7c9348771d7..c20e8cfa5409501a15a04e92df1e1b90
 +
  // llama state API
  
- // deprecated
+ // Returns the *actual* size of the state.
 diff --git a/llama/src/llama-kv-cache-dsa-iswa.h b/llama/src/llama-kv-cache-dsa-iswa.h
-index 28cf95bf05182174fe27e312ab146d8123f79ca0..eb29df07355dfcae5c8a09bcdd889a4d48d48a53 100644
+index 73fbaa7df..cde1ffdac 100644
 --- a/llama/src/llama-kv-cache-dsa-iswa.h
 +++ b/llama/src/llama-kv-cache-dsa-iswa.h
 @@ -63,6 +63,13 @@ public:
@@ -100,7 +100,7 @@ index 28cf95bf05182174fe27e312ab146d8123f79ca0..eb29df07355dfcae5c8a09bcdd889a4d
      // llama_kv_cache_dsa_iswa specific API
      //
 diff --git a/llama/src/llama-kv-cache-dsa.h b/llama/src/llama-kv-cache-dsa.h
-index e74fc4d9100fd5799178d813adf74ec3a61953a4..18cbb8d6aa495c472abd9465ea2b3680e7227958 100644
+index 13a59047c..0b177930a 100644
 --- a/llama/src/llama-kv-cache-dsa.h
 +++ b/llama/src/llama-kv-cache-dsa.h
 @@ -65,6 +65,13 @@ public:
@@ -118,10 +118,10 @@ index e74fc4d9100fd5799178d813adf74ec3a61953a4..18cbb8d6aa495c472abd9465ea2b3680
      // llama_kv_cache_dsa specific API
      //
 diff --git a/llama/src/llama-kv-cache-dsv4.h b/llama/src/llama-kv-cache-dsv4.h
-index ce39867c03427575930c3bdfdbca89523c0514a3..cde8bd9413c6c5558c5ebebf97fd63f5d157d946 100644
+index 50cb11b62..76e9ede4c 100644
 --- a/llama/src/llama-kv-cache-dsv4.h
 +++ b/llama/src/llama-kv-cache-dsv4.h
-@@ -136,6 +136,13 @@ public:
+@@ -138,6 +138,13 @@ public:
      void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
      void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
  
@@ -136,7 +136,7 @@ index ce39867c03427575930c3bdfdbca89523c0514a3..cde8bd9413c6c5558c5ebebf97fd63f5
      // llama_kv_cache_dsv4 specific API
      //
 diff --git a/llama/src/llama-kv-cache-iswa.h b/llama/src/llama-kv-cache-iswa.h
-index 7dab6eaa82c8f631f44e87956f5be95d86d3713f..afc5244fb470d31f7ec760771476cda4b064b93e 100644
+index 65aba2af7..7a370362d 100644
 --- a/llama/src/llama-kv-cache-iswa.h
 +++ b/llama/src/llama-kv-cache-iswa.h
 @@ -83,6 +83,13 @@ public:
@@ -154,7 +154,7 @@ index 7dab6eaa82c8f631f44e87956f5be95d86d3713f..afc5244fb470d31f7ec760771476cda4
      // llama_kv_cache_iswa specific API
      //
 diff --git a/llama/src/llama-kv-cache-msa.h b/llama/src/llama-kv-cache-msa.h
-index f09b6d32b044010faa3b6752be5da77f4a7886f2..7da6cd214a6a326bb5ed25835fdf4e11d58a5006 100644
+index 81c6827f3..2e6923acd 100644
 --- a/llama/src/llama-kv-cache-msa.h
 +++ b/llama/src/llama-kv-cache-msa.h
 @@ -62,6 +62,13 @@ public:
@@ -172,10 +172,10 @@ index f09b6d32b044010faa3b6752be5da77f4a7886f2..7da6cd214a6a326bb5ed25835fdf4e11
  
      llama_kv_cache * get_base() const;
 diff --git a/llama/src/llama-kv-cache.h b/llama/src/llama-kv-cache.h
-index c4d8699def1216170b3d7d00ba2f8712070ebfcf..8a1ad3c2e5ce0a32eec753a657362338e93204de 100644
+index acff46e19..c21a149cc 100644
 --- a/llama/src/llama-kv-cache.h
 +++ b/llama/src/llama-kv-cache.h
-@@ -151,6 +151,13 @@ public:
+@@ -153,6 +153,13 @@ public:
      void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
      void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
  
@@ -190,7 +190,7 @@ index c4d8699def1216170b3d7d00ba2f8712070ebfcf..8a1ad3c2e5ce0a32eec753a657362338
      // llama_kv_cache specific API
      //
 diff --git a/llama/src/llama-memory-hybrid-iswa.h b/llama/src/llama-memory-hybrid-iswa.h
-index c9d3f9f57c50489202052f170f30a1a2a6f60c0b..a05a586d2a8ef77d0bb0ad072e765b317f7ecdca 100644
+index 52c885ac9..8add54a87 100644
 --- a/llama/src/llama-memory-hybrid-iswa.h
 +++ b/llama/src/llama-memory-hybrid-iswa.h
 @@ -76,6 +76,13 @@ public:
@@ -208,10 +208,10 @@ index c9d3f9f57c50489202052f170f30a1a2a6f60c0b..a05a586d2a8ef77d0bb0ad072e765b31
      // llama_memory_hybrid_iswa specific API
      //
 diff --git a/llama/src/llama-memory-hybrid.h b/llama/src/llama-memory-hybrid.h
-index 484eafb749910567b8c50ec36d46bdb678c75426..63871dc676cf4f0836412a159fb85bec6dcf6c09 100644
+index b4df21f15..909bc27ab 100644
 --- a/llama/src/llama-memory-hybrid.h
 +++ b/llama/src/llama-memory-hybrid.h
-@@ -76,6 +76,13 @@ public:
+@@ -77,6 +77,13 @@ public:
      void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
      void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
  
@@ -226,11 +226,11 @@ index 484eafb749910567b8c50ec36d46bdb678c75426..63871dc676cf4f0836412a159fb85bec
      // llama_memory_hybrid specific API
      //
 diff --git a/llama/src/llama-memory-recurrent.cpp b/llama/src/llama-memory-recurrent.cpp
-index 57919accf09569e129ab35b5b2bd4dab7dbe8a3a..d3ab2b627ac857691d6c9d0448a3a99964560e50 100644
+index 0af05571c..e30d5ba26 100644
 --- a/llama/src/llama-memory-recurrent.cpp
 +++ b/llama/src/llama-memory-recurrent.cpp
-@@ -35,6 +35,12 @@ llama_memory_recurrent::llama_memory_recurrent(
-     this->n_rs_seq = n_rs_seq;
+@@ -38,6 +38,12 @@ llama_memory_recurrent::llama_memory_recurrent(
+     this->rs_replay = rs_replay && n_rs_seq > 0;
      rs_idx.assign(n_seq_max, 0);
  
 +    // Recurrent state checkpoint stacks and position-tagged restore arming
@@ -242,7 +242,7 @@ index 57919accf09569e129ab35b5b2bd4dab7dbe8a3a..d3ab2b627ac857691d6c9d0448a3a999
      cells.clear();
      cells.resize(mem_size);
  
-@@ -156,6 +162,10 @@ void llama_memory_recurrent::clear(bool data) {
+@@ -197,6 +203,10 @@ void llama_memory_recurrent::clear(bool data) {
      }
  
      std::fill(rs_idx.begin(), rs_idx.end(), 0);
@@ -253,7 +253,7 @@ index 57919accf09569e129ab35b5b2bd4dab7dbe8a3a..d3ab2b627ac857691d6c9d0448a3a999
  }
  
  bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
-@@ -200,6 +210,19 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
+@@ -256,6 +266,19 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                      cell.pos = p0 - 1;
                      return true;
                  }
@@ -273,7 +273,7 @@ index 57919accf09569e129ab35b5b2bd4dab7dbe8a3a..d3ab2b627ac857691d6c9d0448a3a999
                  return false;
              }
              // invalidate tails which will be cleared
-@@ -417,6 +440,153 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
+@@ -473,6 +496,153 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
      rs_idx[seq_id] = idx;
  }
  
@@ -425,9 +425,9 @@ index 57919accf09569e129ab35b5b2bd4dab7dbe8a3a..d3ab2b627ac857691d6c9d0448a3a999
 +}
 +
  std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_breakdown() const {
-     std::map<ggml_backend_buffer_type_t, size_t> ret;
-     for (const auto & [_, buf] : ctxs_bufs) {
-@@ -873,6 +1043,17 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
+     return ctxs_bufs.memory_breakdown();
+ }
+@@ -953,6 +1123,17 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
      if (n_rs_seq != 0) {
          set_rs_idx(seq_id, 0);
      }
@@ -446,10 +446,10 @@ index 57919accf09569e129ab35b5b2bd4dab7dbe8a3a..d3ab2b627ac857691d6c9d0448a3a999
  
  void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id) const {
 diff --git a/llama/src/llama-memory-recurrent.h b/llama/src/llama-memory-recurrent.h
-index 4abb3f5cf5c09611844dff5361ca36e51ff9c07f..b8cd5bfbc0a2202e34e14ddc3d5452545c99bc40 100644
+index f444b9b8e..8312473f4 100644
 --- a/llama/src/llama-memory-recurrent.h
 +++ b/llama/src/llama-memory-recurrent.h
-@@ -66,6 +66,15 @@ public:
+@@ -68,6 +68,15 @@ public:
      void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
      void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
  
@@ -465,7 +465,7 @@ index 4abb3f5cf5c09611844dff5361ca36e51ff9c07f..b8cd5bfbc0a2202e34e14ddc3d545254
      uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
      uint32_t size = 0; // total number of cells, shared across all sequences
      uint32_t used = 0; // used cells (i.e. at least one seq_id)
-@@ -78,6 +87,25 @@ public:
+@@ -83,6 +92,25 @@ public:
  
      void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
  
@@ -492,10 +492,10 @@ index 4abb3f5cf5c09611844dff5361ca36e51ff9c07f..b8cd5bfbc0a2202e34e14ddc3d545254
      uint32_t n = 0;
  
 diff --git a/llama/src/llama-memory.h b/llama/src/llama-memory.h
-index db825396645e61c94213ca1e94b78d71d1538d67..5887d851dde457bc708d67119d069afacd6d504f 100644
+index 37d01ed11..9ee6b903a 100644
 --- a/llama/src/llama-memory.h
 +++ b/llama/src/llama-memory.h
-@@ -124,6 +124,18 @@ struct llama_memory_i {
+@@ -156,6 +156,18 @@ struct llama_memory_i {
  
      virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
      virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;

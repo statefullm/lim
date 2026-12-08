@@ -57,7 +57,7 @@ LIM avoids this by design: it runs locally as a single persistent process where 
 4. Optional: [SearXNG](https://github.com/searxng/searxng) for web search and [Docling](https://github.com/DS4SD/docling) for PDF reading. LIM auto-starts them on demand; override the commands with `LIM_SEARXNG_CMD` / `LIM_DOCLING_CMD` (see **Web Search & PDF Setup** below).
 5. Optional: spoken audio output (`/audio on`): the browser server synthesizes the LLM output with Kokoro-82M (Python `kokoro-onnx`) and streams it to the browser, which plays it -- the audio comes out of the machine running the browser (see **Audio Output** below).
 
-> **Note:** llama.cpp is bundled as a git subrepo with four in-tree patches (kept as `*.patch` files): recurrent state checkpointing for instant `/undo` on hybrid models, UTF-8 robustness, MTP support (`LIM_MTP` on `qwen4exp`), and Q8_0 KV flash-attention.
+> **Note:** llama.cpp is bundled as a git subrepo with one in-tree patch (kept as `llama-checkpoint.patch`): recurrent state checkpointing for instant `/undo` on hybrid models. The changes LIM previously patched in (UTF-8 robustness and `qwen4exp` MTP, used by `LIM_MTP`) are now provided by upstream llama.cpp itself. The Q8_0 KV flash-attention optimization is not applied: upstream's rewritten CUDA flash-attention kernel handles only F16 K/V natively, so Q8_0 K/V falls back to an F16 pre-conversion.
 
 ---
 
