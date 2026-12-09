@@ -318,6 +318,32 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     return ncols2;
 }
 
+// The MMA kernel dequantizes Q8_0 K/V tiles while loading them, so no f16 pre-conversion of the
+//     cache is needed. Only these head sizes have Q8_0 variants compiled, they are routed by
+//     ggml_cuda_flash_attn_ext_mma_f16. Both the conversion and its scratch buffer are decided from
+//     this predicate, the two must agree.
+static bool ggml_cuda_fattn_mma_f16_can_use_q8_0(const int cc, const ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    if (K->type != GGML_TYPE_Q8_0 || V->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+
+    if ((Q->ne[0] != 128 && Q->ne[0] != 256) || V->ne[0] != Q->ne[0]) {
+        return false;
+    }
+
+    // The Q8_0 variants are the GQA-optimized ones only:
+    if (ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) != 8) {
+        return false;
+    }
+
+    // The kernel loads whole blocks, the row stride must be a multiple of one:
+    return K->nb[1] % sizeof(block_q8_0) == 0 && V->nb[1] % sizeof(block_q8_0) == 0;
+}
+
 template <int DKQ, int DV, ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -490,6 +516,19 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
+
+    // Q8_0 K/V are dequantized by the MMA kernel itself, no f16 pre-conversion of the cache. The
+    //     GQA-optimized ncols2 = 8 builds are the only Q8_0 variants compiled, for these head sizes:
+    if (ggml_cuda_fattn_mma_f16_can_use_q8_0(ggml_cuda_get_device(), dst)) {
+        const int64_t DKQ = dst->src[0]->ne[0];
+        if (DKQ == 128) {
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<128, 128, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        } else {
+            GGML_ASSERT(DKQ == 256);
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<256, 256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        }
+        return;
+    }
 
     if constexpr (GGML_CUDA_FA_F16_F16) {
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
@@ -898,14 +937,17 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
 
+    // The MMA kernel dequantizes Q8_0 K/V tiles itself, no f16 pre-conversion is reserved for it:
+    const bool mma_q8_0 = kernel == BEST_FATTN_KERNEL_MMA_F16 && ggml_cuda_fattn_mma_f16_can_use_q8_0(device, dst);
+
     bool need_f16_K = false;
     bool need_f16_V = false;
 
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
         case BEST_FATTN_KERNEL_MMA_F16:
-            need_f16_K = true;
-            need_f16_V = true;
+            need_f16_K = !mma_q8_0;
+            need_f16_V = !mma_q8_0;
             break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
