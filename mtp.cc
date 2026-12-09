@@ -33,12 +33,12 @@ bool mtp_timings_enabled() {
 }
 
 std::string MtpPhaseTimings::line() const {
-  char buf[400];
+  char buf[512];
   snprintf(buf, sizeof(buf),
            "main1 %dx %.2f | mainK %dx %.2f | hidden %dx %.2f | "
-           "mirror %dx %.2f (%dx %.2f sub) | draft %dx %.2f (%dx %.2f sub)",
+           "mirror %dx %.2f (%dx %.2f sub) | hold %dx %.2f | draft %dx %.2f (%dx %.2f sub)",
            main_1.n, main_1.avg(), main_k.n, main_k.avg(), hidden.n, hidden.avg(),
-           mirror.n, mirror.avg(), mirror_sub.n, mirror_sub.avg(),
+           mirror.n, mirror.avg(), mirror_sub.n, mirror_sub.avg(), hold.n, hold.avg(),
            draft.n, draft.avg(), draft_sub.n, draft_sub.avg());
   return std::string(buf);
 }
@@ -373,6 +373,7 @@ void MtpSpeculator::process(const common_batch& batch) {
 
 void MtpSpeculator::mirror_pending(llama_token token, llama_pos pos, int32_t hidden_row) {
   if (!valid_) return;
+  MtpScopeTimer t(g_mtp_timings.hold);
 
   // The row's state is the main hidden of the row that sampled this token: the
   // cell convention is (x_p, h_{p-1}) and that row sits at p-1.  The buffer

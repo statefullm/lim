@@ -75,9 +75,10 @@ struct MtpPhaseTimings {
   MtpPhase hidden;   // llama_get_embeddings_nextn: the main decode's GPU wait + D2H
   MtpPhase mirror;   // one mirror extension (decode + sync + hidden read)
   MtpPhase mirror_sub; // its llama_process submit alone: the CPU-side cost
+  MtpPhase hold;     // one pending-mirror decode: the held token's own row
   MtpPhase draft;    // one draft chain decode (decode + sample + hidden read)
   MtpPhase draft_sub;  // its llama_process submit alone: the CPU-side cost
-  void reset() { main_1 = main_k = hidden = mirror = mirror_sub = draft = draft_sub = MtpPhase{}; }
+  void reset() { main_1 = main_k = hidden = mirror = mirror_sub = hold = draft = draft_sub = MtpPhase{}; }
   std::string line() const;
 };
 

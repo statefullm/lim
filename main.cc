@@ -473,7 +473,7 @@ int main(int argc, char ** argv) {
   // Benchmark chatbot modes 1/2 are excluded.
   bool mtp_enabled = false;
   bool mtp_use_sidecar = false;
-  int mtp_draft_len = 4;
+  int mtp_draft_len = 2;
   int mtp_draft_batch = 128;
   ggml_type mtp_kv_type = GGML_TYPE_Q8_0;
   {
