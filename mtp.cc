@@ -20,10 +20,59 @@ static constexpr int ADAPT_STREAK = 2;
 
 MtpSpeculator* g_mtp = nullptr;
 
+// --- decode-phase timing (see mtp.h) --------------------------------------
+
+MtpPhaseTimings g_mtp_timings;
+
+bool mtp_timings_enabled() {
+  static const bool enabled = [](){
+    const char* e = getenv("LIM_MTP_TIMING");
+    return e != nullptr && strlen(e) > 0 && strcmp(e, "0") != 0;
+  }();
+  return enabled;
+}
+
+std::string MtpPhaseTimings::line() const {
+  char buf[400];
+  snprintf(buf, sizeof(buf),
+           "main1 %dx %.2f | mainK %dx %.2f | hidden %dx %.2f | "
+           "mirror %dx %.2f (%dx %.2f sub) | draft %dx %.2f (%dx %.2f sub)",
+           main_1.n, main_1.avg(), main_k.n, main_k.avg(), hidden.n, hidden.avg(),
+           mirror.n, mirror.avg(), mirror_sub.n, mirror_sub.avg(),
+           draft.n, draft.avg(), draft_sub.n, draft_sub.avg());
+  return std::string(buf);
+}
+
+static std::string perf_part(const char * name, const llama_perf_context_data & d) {
+  char buf[192];
+  snprintf(buf, sizeof(buf),
+           "%s: eval %dx %.2f ms, peval %d tok %.2f ms, graph reused %d, realloc %d/%d",
+           name, d.n_eval, d.t_eval_ms / (double)std::max(1, d.n_eval),
+           d.n_p_eval, d.t_p_eval_ms / (double)std::max(1, d.n_p_eval), d.n_reused,
+           d.n_reallocs_same, d.n_reallocs_diff);
+  return std::string(buf);
+}
+
+std::string mtp_perf_line(llama_context * ctx_main, llama_context * ctx_dft) {
+  std::string out = perf_part("main", llama_perf_context(ctx_main));
+  if (ctx_dft != nullptr) {
+    out += " | " + perf_part("dft", llama_perf_context(ctx_dft));
+  }
+  return out;
+}
+
+void mtp_perf_reset(llama_context * ctx_main, llama_context * ctx_dft) {
+  llama_perf_context_reset(ctx_main);
+  if (ctx_dft != nullptr) {
+    llama_perf_context_reset(ctx_dft);
+  }
+}
+
 MtpSpeculator* MtpSpeculator::create(llama_context* ctx_main, llama_model* model,
                                      const llama_context_params& cparams_main,
                                      int draft_len,
-                                     int draft_batch) {
+                                     int draft_batch,
+                                     ggml_type mirror_type) {
   if (ctx_main == nullptr || model == nullptr) return nullptr;
   if (llama_model_n_layer_nextn(model) < 1) {
     diag("MTP: model has no nextn (MTP) layers -- MTP disabled", "\033[33m");
@@ -79,19 +128,19 @@ MtpSpeculator* MtpSpeculator::create(llama_context* ctx_main, llama_model* model
   mc.n_outputs_max_per_seq = 2;
   self->n_batch_mtp_ = mc.n_batch;
 
-  // Mirror KV quantization: always Q8_0, independent of the main cache
-  // type.  The draft context holds a SINGLE layer's KV and every proposal
-  // is verified by the main model, so the mirror's precision only costs
-  // acceptance rate (the verify pass re-samples every committed token from
-  // the full-precision target chain) -- never output correctness.  Q8_0 is
-  // the most compact type the MMA_F16 flash-attention kernel natively
-  // dequantizes: F16 doubles the mirror's size, and other quant types
-  // trigger the full-cache F16 pre-conversion whose f16_extra buffer scales
-  // with the context.  A Q8_0 mirror works with an F16 main KV -- the MTP
-  // layer's inputs are full-precision hidden states, so the quantized-
+  // Mirror KV quantization: LIM_MTP_KV_TYPE (default Q8_0), independent of
+  // the main cache type.  The draft context holds a SINGLE layer's KV and
+  // every proposal is verified by the main model, so the mirror's precision
+  // only costs acceptance rate (the verify pass re-samples every committed
+  // token from the full-precision target chain) -- never output correctness.
+  // Q8_0 is the most compact type the MMA_F16 flash-attention kernel
+  // dequantizes natively: F16 doubles the mirror's size, and other quant
+  // types trigger the full-cache F16 pre-conversion whose f16_extra buffer
+  // scales with the context.  A Q8_0 mirror works with an F16 main KV -- the
+  // MTP layer's inputs are full-precision hidden states, so the quantized-
   // mirror acceptance cost stays second-order.
-  mc.type_k = GGML_TYPE_Q8_0;
-  mc.type_v = GGML_TYPE_Q8_0;
+  mc.type_k = mirror_type;
+  mc.type_v = mirror_type;
 
   // Mirror KV estimate (pre-creation): the draft context holds ONE
   // full-attention layer's KV (n_head_kv x head_dim, keys + values) per
@@ -229,13 +278,19 @@ void MtpSpeculator::process(const common_batch& batch) {
   if (!valid_ || batch.size() <= 0 || !batch.has_token()) {
     return;
   }
-  const float* h = llama_get_embeddings_nextn(ctx_main_);
+  const int n = batch.size();
+
+  // The mirror's first act is to read the main context's hidden states, which
+  // also waits for the main decode's GPU work: time it apart from the mirror.
+  const float * h;
+  {
+    MtpScopeTimer t(g_mtp_timings.hidden);
+    h = llama_get_embeddings_nextn(ctx_main_);
+  }
   if (!h) {
     invalidate("main context returned no nextn hidden states");
     return;
   }
-
-  const int n = batch.size();
 
   // Position guard: the mirror KV requires strictly-increasing positions
   // (a new row must start after the mirror's current max, X < Y; a
@@ -268,31 +323,39 @@ void MtpSpeculator::process(const common_batch& batch) {
     }
   }
 
+  // One mirror extension per call: the decode, its sync, and the hidden read.
+  {
+    MtpScopeTimer t(g_mtp_timings.mirror);
     origin_has_logits_ = false;
-  for (int start = 0; start < n; start += n_batch_mtp_) {
-    const int chunk = std::min(n_batch_mtp_, n - start);
-    mtp_batch_->clear();
-    for (int i = 0; i < chunk; i++) {
-      const int g = start + i;
-      const bool is_last = (g == n - 1);
-      // Mirror cell (x_g, h_{g-1}): the state is the main hidden state of the
-      // previous row (pending_h_ for the very first row of the context).
-      const float* embd = (g == 0) ? pending_h_.data() : h + (size_t)(g - 1) * n_embd_;
-      const int32_t idx = mtp_batch_->add(batch.tokens[g].id, batch.tokens[g].pos[0], 0, is_last);
-      mtp_batch_->set_embd_state(idx, { embd, 1, (size_t)n_embd_ });
-    }
-    const int rc = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, mtp_batch_->get());
-    if (rc != 0) {
-      invalidate("MTP mirror decode failed (rc=" + std::to_string(rc) + ")");
-      return;
-    }
-    if (start + chunk == n) {
-      // The last main row carries MTP logits: the draft's first proposal is
-      // sampled from this existing mirror row with no extra decode.
-      origin_row_idx_ = chunk - 1;
-      origin_has_logits_ = true;
-      const float* mh = llama_get_embeddings_nextn_ith(ctx_dft_, origin_row_idx_);
-      if (mh) mtp_h_last_.assign(mh, mh + n_embd_);
+    for (int start = 0; start < n; start += n_batch_mtp_) {
+      const int chunk = std::min(n_batch_mtp_, n - start);
+      mtp_batch_->clear();
+      for (int i = 0; i < chunk; i++) {
+        const int g = start + i;
+        const bool is_last = (g == n - 1);
+        // Mirror cell (x_g, h_{g-1}): the state is the main hidden state of the
+        // previous row (pending_h_ for the very first row of the context).
+        const float* embd = (g == 0) ? pending_h_.data() : h + (size_t)(g - 1) * n_embd_;
+        const int32_t idx = mtp_batch_->add(batch.tokens[g].id, batch.tokens[g].pos[0], 0, is_last);
+        mtp_batch_->set_embd_state(idx, { embd, 1, (size_t)n_embd_ });
+      }
+      int rc;
+      {
+        MtpScopeTimer s(g_mtp_timings.mirror_sub);
+        rc = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, mtp_batch_->get());
+      }
+      if (rc != 0) {
+        invalidate("MTP mirror decode failed (rc=" + std::to_string(rc) + ")");
+        return;
+      }
+      if (start + chunk == n) {
+        // The last main row carries MTP logits: the draft's first proposal is
+        // sampled from this existing mirror row with no extra decode.
+        origin_row_idx_ = chunk - 1;
+        origin_has_logits_ = true;
+        const float* mh = llama_get_embeddings_nextn_ith(ctx_dft_, origin_row_idx_);
+        if (mh) mtp_h_last_.assign(mh, mh + n_embd_);
+      }
     }
   }
 
@@ -306,6 +369,45 @@ void MtpSpeculator::process(const common_batch& batch) {
 
   mirror_pos_ = batch.tokens[n - 1].pos[0];
   last_token_ = batch.tokens[n - 1].id;
+}
+
+void MtpSpeculator::mirror_pending(llama_token token, llama_pos pos, int32_t hidden_row) {
+  if (!valid_) return;
+
+  // The row's state is the main hidden of the row that sampled this token: the
+  // cell convention is (x_p, h_{p-1}) and that row sits at p-1.  The buffer
+  // holds the last main decode's rows and is still live -- no main decode has
+  // run since the sample.
+  const float* h = llama_get_embeddings_nextn(ctx_main_);
+  if (!h) {
+    invalidate("main context returned no nextn hidden states");
+    return;
+  }
+  const float* embd = h + (size_t)hidden_row * (size_t)n_embd_;
+
+  // The previous round's draft chain pushed the mirror past this position.
+  if (pos <= llama_memory_seq_pos_max(llama_get_memory(ctx_dft_), 0)) {
+    if (!llama_memory_seq_rm(llama_get_memory(ctx_dft_), 0, pos, -1)) {
+      invalidate("MTP mirror rollback failed (seq_rm)");
+      return;
+    }
+  }
+
+  mtp_batch_->clear();
+  const int32_t idx = mtp_batch_->add(token, pos, 0, true);
+  mtp_batch_->set_embd_state(idx, { embd, 1, (size_t)n_embd_ });
+  if (llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, mtp_batch_->get()) != 0) {
+    invalidate("MTP pending-mirror decode failed");
+    return;
+  }
+
+  const float* mh = llama_get_embeddings_nextn_ith(ctx_dft_, 0);
+  if (mh) mtp_h_last_.assign(mh, mh + n_embd_);
+  mtp_last_embd_.assign(embd, embd + n_embd_);
+  mirror_pos_         = pos;
+  last_token_         = token;
+  origin_row_idx_     = 0;
+  origin_has_logits_  = true;
 }
 
 void MtpSpeculator::clear() {
@@ -419,10 +521,17 @@ std::vector<llama_token> MtpSpeculator::draft() {
   // previous chain row (its input is the previous chain row's MTP output).
   llama_pos pos = mirror_pos_ + 1;
   for (int j = 1; j < draft_len_; j++) {
+    // Per chain decode: the submit, its sync (the sample), and the hidden read.
+    MtpScopeTimer t(g_mtp_timings.draft);
     mtp_batch_->clear();
     const int32_t idx = mtp_batch_->add(d, pos, 0, true);
     mtp_batch_->set_embd_state(idx, { hrow.data(), 1, (size_t)n_embd_ });
-    if (llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, mtp_batch_->get()) != 0) {
+    int rc;
+    {
+      MtpScopeTimer s(g_mtp_timings.draft_sub);
+      rc = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, mtp_batch_->get());
+    }
+    if (rc != 0) {
       invalidate("MTP draft chain decode failed");
       return {};
     }

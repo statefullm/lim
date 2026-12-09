@@ -177,15 +177,14 @@ private:
   // target's own token.  A free bonus token is sampled from the last verify
   // row when all drafts match.
   std::vector<llama_token> spec_draft_;
-  bool spec_origin_pending_ = false;    // next sample (default row) vs d1
+  bool spec_origin_pending_ = false;    // V row 0 (the held token) not yet compared
   bool spec_in_progress_ = false;       // sampling verify rows (batch_ = V)
   bool spec_bonus_pending_ = false;     // next sample (last V row) = bonus
   bool spec_verify_pending_ = false;    // decode V after this iteration's feed
   bool spec_round_complete_pending_ = false; // round closes when bonus is fed
   bool spec_no_feed_ = false;           // this iteration's feed = no-decode advance
   int spec_verify_row_ = 0;             // verify row to sample this iteration
-  int spec_verify_rows_ = 0;            // V row count (k - 1)
-  int spec_draft_idx_ = 0;              // 1-based draft idx of current comparison
+  int spec_verify_rows_ = 0;            // V row count (k): rows 0..k-1 compare
   int spec_committed_verify_ = 0;       // verify rows committed so far
   // Latch set by spec_rollback_redecode() when the main memory was cleared
   // and the committed prefix re-decoded: the recurrent-checkpoint bookkeeping

@@ -51,9 +51,64 @@
 
 #include "llama.h"
 #include "common.h"
+#include <chrono>
 #include <string>
 #include <vector>
 #include <memory>
+
+// --- decode-phase timing --------------------------------------------------
+// Wall-clock attribution of a turn between the three decodes LIM drives per
+// token: the main context's, the mirror's extension, and the draft chain.
+// LIM_MTP_TIMING=1 prints one line per turn (session.cc), for MTP=0 runs too,
+// as the baseline for the same phases.
+struct MtpPhase {
+  double ms = 0.0;
+  int    n  = 0;
+  void add(double t_ms) { ms += t_ms; ++n; }
+  double avg() const { return n > 0 ? ms / n : 0.0; }
+};
+
+// Accumulates one MtpPhase; reset per turn.
+struct MtpPhaseTimings {
+  MtpPhase main_1;   // main decode, single row
+  MtpPhase main_k;   // main decode, several rows (the MTP verify batch)
+  MtpPhase hidden;   // llama_get_embeddings_nextn: the main decode's GPU wait + D2H
+  MtpPhase mirror;   // one mirror extension (decode + sync + hidden read)
+  MtpPhase mirror_sub; // its llama_process submit alone: the CPU-side cost
+  MtpPhase draft;    // one draft chain decode (decode + sample + hidden read)
+  MtpPhase draft_sub;  // its llama_process submit alone: the CPU-side cost
+  void reset() { main_1 = main_k = hidden = mirror = mirror_sub = draft = draft_sub = MtpPhase{}; }
+  std::string line() const;
+};
+
+// Times one MtpPhase, adding the elapsed milliseconds on destruction.
+class MtpScopeTimer {
+public:
+  explicit MtpScopeTimer(MtpPhase & phase)
+    : phase_(phase), t0_(std::chrono::steady_clock::now()) {}
+  ~MtpScopeTimer() {
+    phase_.add(std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - t0_).count());
+  }
+  MtpScopeTimer(const MtpScopeTimer &) = delete;
+  MtpScopeTimer & operator=(const MtpScopeTimer &) = delete;
+
+private:
+  MtpPhase & phase_;
+  std::chrono::steady_clock::time_point t0_;
+};
+
+extern MtpPhaseTimings g_mtp_timings;
+
+// LIM_MTP_TIMING=1 (cached at first call).
+bool mtp_timings_enabled();
+
+// llama.cpp's own per-context counters for the same turn line: ms per single-row
+// eval and per multi-row (prompt/verify) eval, plus how many of those decodes
+// reused the previous ggml graph. ctx_dft is the draft context (nullptr with
+// MTP off). mtp_perf_reset() at the turn boundary so they cover one turn.
+std::string mtp_perf_line(llama_context * ctx_main, llama_context * ctx_dft);
+void mtp_perf_reset(llama_context * ctx_main, llama_context * ctx_dft);
 
 class MtpSpeculator {
 public:
@@ -64,10 +119,12 @@ public:
   // scheduler work buffers scale with this and dominate the draft context's
   // VRAM cost, while nothing ever decodes more rows than this at once (the
   // draft chain is single-row; the mirror prefill just runs in more chunks).
+  // mirror_type is the mirror KV type (LIM_MTP_KV_TYPE, default Q8_0).
   static MtpSpeculator* create(llama_context* ctx_main, llama_model* model,
                                const llama_context_params& cparams_main,
                                int draft_len,
-                               int draft_batch);
+                               int draft_batch,
+                               ggml_type mirror_type = GGML_TYPE_Q8_0);
 
   ~MtpSpeculator();
 
@@ -95,6 +152,14 @@ public:
   // No-op when invalid.  On MTP decode failure the speculator invalidates
   // itself (falls back to normal decoding).
   void process(const common_batch& batch);
+
+  // Mirror ONE row for a token that is committed but not yet decoded on main,
+  // so a round can be drafted before its own row exists: the round's verify
+  // batch decodes it as row 0.  The row's state is the main hidden of
+  // `hidden_row`, the row of the last main decode that sampled this token (the
+  // mirror convention is (x_p, h_{p-1})).  Rolls the mirror back to `pos`,
+  // which the previous round's draft chain wrote past.
+  void mirror_pending(llama_token token, llama_pos pos, int32_t hidden_row);
 
   // Clear the mirror (main context was cleared).  Re-arms the speculator:
   // the mirror rebuilds from the next main decode.

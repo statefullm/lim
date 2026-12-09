@@ -1619,6 +1619,12 @@ TokenGenerator::Result ChatSession::generate_response(bool is_correction_gen) {
     llama_sampler_reset(smpl_);
   }
 
+  // Zero the turn's decode-phase counters (LIM_MTP_TIMING) here rather than at
+  // the report below, so the prompt prefill -- which runs before generate() --
+  // stays out of the first turn's numbers.
+  g_mtp_timings.reset();
+  mtp_perf_reset(ctx_, g_mtp ? g_mtp->draft_ctx() : nullptr);
+
   // Compute turn timeout from environment
   static constexpr double DEFAULT_TURN_TIMEOUT_SEC = 3600.0;
   const char* timeout_env = getenv("LIM_TURN_TIMEOUT");
@@ -1882,6 +1888,18 @@ TokenGenerator::Result ChatSession::generate_response(bool is_correction_gen) {
       }
       g_mtp->reset_stats();
     }
+  }
+
+  // Per-turn decode-phase timing (LIM_MTP_TIMING=1): which of the three decodes
+  // the turn's time goes to. Reported with and without MTP, so the same phases
+  // can be compared against the mode 0 baseline.
+  if (mtp_timings_enabled()) {
+    const std::string timings = g_mtp_timings.line() + " || " +
+                                mtp_perf_line(ctx_, g_mtp ? g_mtp->draft_ctx() : nullptr);
+    if (tps_log.is_open()) {
+      tps_log << "# MTP timing: " << timings << "\n";
+    }
+    diag(std::string("MTP timing: ") + timings, "\033[90m");
   }
 
   // Flush TPS log so data is durable after each turn

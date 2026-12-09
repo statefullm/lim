@@ -511,7 +511,7 @@ TokenGenerator::Result TokenGenerator::generate() {
         // draft tokens occupying its place.  Roll the cells back
         // first, exactly like the comparison block's mismatch path.
         if (spec_in_progress_ && spec_verify_row_ < spec_verify_rows_) {
-          if (next_token == spec_draft_[spec_draft_idx_ - 1]) {
+          if (next_token == spec_draft_[spec_verify_row_]) {
             spec_no_feed_ = true;
             spec_committed_verify_ = spec_verify_row_ + 1;
             if (g_mtp) g_mtp->on_verify_match();
@@ -523,13 +523,12 @@ TokenGenerator::Result TokenGenerator::generate() {
               ok = spec_rollback_redecode();
             }
             if (g_mtp) {
-              g_mtp->on_verify_mismatch(spec_draft_idx_);
+              g_mtp->on_verify_mismatch(spec_verify_row_);
               g_mtp->note_round(1 + spec_committed_verify_ + 1);
             }
             spec_in_progress_ = false;
-            // Defensive (matches the comparison path): the EOG
-            // feed below must decode; feed_token already cleared
-            // this at the end of the previous iteration.
+            // The EOG ends the turn, so the target's own token takes a plain
+            // 1-row feed rather than being held for a next round.
             spec_no_feed_ = false;
             spec_verify_row_ = 0;
             spec_draft_.clear();
@@ -565,17 +564,24 @@ TokenGenerator::Result TokenGenerator::generate() {
     // so the committed sequence is distribution-exact regardless of the
     // sampling configuration.
     if (spec_bonus_pending_) {
-      // Bonus token (all drafts matched): no comparison, fed normally.
-      // Mark the round complete for the post-feed count: for k > 1 the
-      // all-matched branch no longer sets it (counting there would
-      // credit the bonus before it is sampled); for k = 1 the verify
-      // branch already set it, so this is idempotent.
+      // Bonus token (all drafts matched): no comparison.  Its KV cell does not
+      // exist yet either, so it is held and becomes row 0 of the next round's
+      // batch.  The round's count is deferred to the round start (which is
+      // where the next round is armed) so a break before it still counts the
+      // round without crediting an un-sampled bonus.
       spec_bonus_pending_ = false;
       spec_round_complete_pending_ = true;
+      spec_no_feed_ = true;
       if (g_mtp) g_mtp->on_bonus();
-    } else if (spec_origin_pending_) {
+    } else if (spec_in_progress_ && spec_verify_row_ < spec_verify_rows_) {
+      // Row i of the batch [t, d1..dk] holds the token at position p+i, so its
+      // logits sample p+i+1 -- draft i+1.  Row 0 is the held token's own row,
+      // which is what verifies d1: there is no separate origin comparison, and
+      // d1's cell is created by this same batch.
+      const bool origin_row = spec_origin_pending_;
       spec_origin_pending_ = false;
-      const bool origin_matched = (next_token == spec_draft_[0]);
+      const bool matched = (next_token == spec_draft_[spec_verify_row_]);
+
       if (canary_max_tokens_ > 0) {
         // Canary round accounting: round 1 is the mirror heal point
         // (on_mirror_loaded() does not reconstruct the hidden-state
@@ -589,50 +595,24 @@ TokenGenerator::Result TokenGenerator::generate() {
         // measure EOG-conditional entropy, not the restore's health.
         if (++canary_round_ >= 2 && !eog_recovered_this_token_) {
           canary_origin_total_++;
-          if (origin_matched) canary_origin_match_++;
+          if (matched) canary_origin_match_++;
         }
       }
-      if (origin_matched) {
-        // d1 matched: commit it WITHOUT a decode (spec_no_feed_).
-        // The verify batch below decodes d1..dk in one pass, so d1's
-        // KV cell comes from there -- and its row's logits are what
-        // sample d2's position, so every draft is verified at its own
-        // position (the common_sampler_sample_and_accept_n protocol).
-        // A separate d1 feed would discard the row's logits, shifting
-        // every verify-row sample one position ahead of its draft.
-        spec_no_feed_ = true;
-        spec_verify_pending_ = true;
-        spec_in_progress_ = true;
-        spec_verify_row_ = 0;
-        spec_verify_rows_ = (int)spec_draft_.size() - 1;
-        spec_committed_verify_ = 0;
-        spec_draft_idx_ = 2;
-        if (g_mtp) g_mtp->on_origin_match();
-      } else {
-        // d1 rejected: discard the drafts; this token is handled
-        // exactly like a non-speculative token.
-        spec_draft_.clear();
-        if (g_mtp) {
-          g_mtp->on_origin_mismatch();
-          g_mtp->note_round(1);
-        }
-      }
-    } else if (spec_in_progress_ && spec_verify_row_ < spec_verify_rows_) {
-      if (next_token == spec_draft_[spec_draft_idx_ - 1]) {
+
+      if (matched) {
         // Matched: the KV cell at this position already holds the
         // identical token (decoded with the verify batch) -- commit
         // it without a decode.
         spec_no_feed_ = true;
-        spec_committed_verify_ = spec_verify_row_ + 1;
+        spec_committed_verify_++;
         spec_verify_row_++;
-        spec_draft_idx_++;
-        if (g_mtp) g_mtp->on_verify_match();
+        if (g_mtp) {
+          if (origin_row) g_mtp->on_origin_match();
+          else            g_mtp->on_verify_match();
+        }
         if (spec_verify_row_ >= spec_verify_rows_) {
-          // All drafts matched: the next sample (last verify row)
-          // is a free bonus token.  The round-complete count is
-          // deferred to the bonus feed (the bonus branch above /
-          // the k=1 verify branch) so a break before the bonus
-          // sample counts the round without the un-sampled bonus.
+          // All drafts matched: the next sample (the last verify row)
+          // is a free bonus token.
           spec_in_progress_ = false;
           spec_bonus_pending_ = true;
         }
@@ -651,15 +631,18 @@ TokenGenerator::Result TokenGenerator::generate() {
           }
         }
         if (g_mtp) {
-          g_mtp->on_verify_mismatch(spec_draft_idx_);
-          g_mtp->note_round(1 + spec_committed_verify_ + 1);
+          if (origin_row) g_mtp->on_origin_mismatch();
+          g_mtp->on_verify_mismatch(spec_verify_row_);
+          // The held token is credited by the next round that decodes it, so
+          // no trailing +1 for it here.
+          g_mtp->note_round(1 + spec_committed_verify_);
         }
         spec_in_progress_ = false;
-        spec_no_feed_ = false;
+        // next_token is the target's own token: held (spec_no_feed_) for the
+        // round armed just below, or fed normally when MTP cannot draft.
+        spec_no_feed_ = true;
         spec_verify_row_ = 0;
         spec_draft_.clear();
-        // next_token is the target's own token; feed_token below
-        // commits it as in the normal path.
       }
     }
 
@@ -1140,37 +1123,73 @@ TokenGenerator::Result TokenGenerator::generate() {
     // Reset EOG-recovery flag for the next iteration.
     eog_recovered_this_token_ = false;
 
+    // --- MTP: close a finished round, then arm the next ---
+    if (spec_round_complete_pending_) {
+      // The bonus was sampled: the round committed its held token plus every
+      // matched draft.  The bonus itself is held too, and the next round
+      // counts it as its own row 0.
+      if (g_mtp) g_mtp->note_round(1 + spec_verify_rows_);
+      spec_round_complete_pending_ = false;
+    }
+    if (!spec_in_progress_ && !spec_verify_pending_ && !spec_bonus_pending_ &&
+        !spec_origin_pending_) {
+      // No round is active.  The token is either held (a mismatched target or
+      // the bonus: committed, emitted, no KV cell yet) or freshly sampled.
+      // Mirror it (its state is the row that sampled it), draft from that row,
+      // and commit it without a decode: the round's batch decodes it as row 0,
+      // which also verifies d1.  Every main decode is then the same (k+1)-row
+      // shape -- the 1-row/4-row alternation would otherwise rebuild the ggml
+      // graph and its CUDA graph on every single decode.
+      spec_draft_.clear();
+      if (g_mtp && g_mtp->can_draft()) {
+        g_mtp->mirror_pending(next_token, n_past_, mtp_sample_row);
+        spec_draft_ = g_mtp->draft();
+      }
+      if (spec_draft_.empty()) {
+        // MTP cannot draft (disabled, invalidated, or the draft failed): the
+        // token takes the plain 1-row feed instead of being held.
+        spec_no_feed_ = false;
+      } else {
+        spec_origin_pending_   = true;
+        spec_in_progress_      = true;
+        spec_verify_row_       = 0;
+        spec_verify_rows_      = (int)spec_draft_.size();
+        spec_committed_verify_ = 0;
+        spec_no_feed_          = true;
+        spec_verify_pending_   = true;
+      }
+    }
+
     if (!feed_token()) {
       early_exit = true;
       break;
     }
 
-    // --- MTP: post-feed round advancement ---
+    // --- MTP: decode the armed round's batch ---
     if (spec_verify_pending_) {
-      // d1 (the origin token) was just committed no-feed: its KV cell
-      // does not exist yet.  Decode the full verify batch [d1..dk] in
-      // one pass -- every position is new, so the recurrent state
-      // advances through them exactly once, and each row's logits
-      // verify the next draft at its own position (row 0 verifies d2,
-      // ..., row k-2 verifies dk; row k-1 yields the bonus), exactly
-      // like common_sampler_sample_and_accept_n.  One forward
-      // evaluates every draft at once: the speculative speedup.
+      // The round's held token was just committed no-feed: its KV cell does
+      // not exist yet.  Decode [t, d1..dk] in one pass -- every position is
+      // new, so the recurrent state advances through them exactly once, and
+      // each row's logits verify the draft at the next position (row 0
+      // verifies d1, ..., row k-1 verifies dk; row k yields the bonus), exactly
+      // like common_sampler_sample_and_accept_n.  One forward evaluates every
+      // draft at once: the speculative speedup.
       spec_verify_pending_ = false;
       batch_.clear();
       const int k = (int)spec_draft_.size();
+      batch_.add(next_token, n_past_ - 1, 0, true);
       for (int i = 0; i < k; i++) {
-        batch_.add(spec_draft_[i], n_past_ - 1 + i, 0, true);
+        batch_.add(spec_draft_[i], n_past_ + i, 0, true);
       }
       if (!handle_llama_decode_error(ctx_, batch_)) {
         // Decode failed (KV exhausted or aborted): the verify cells
         // may be partially written.  Drop the uncommitted draft
-        // cells (keep d1's if it made it in), then either keep d1
-        // committed -- truncating the batch to its row so a later
-        // /continue samples valid logits -- or, if no verify cell
-        // survived, drop d1 from the tracker (it has no KV cell)
-        // and empty the batch so /continue cannot sample stale
-        // logits.  MTP may have been invalidated by the hook along
-        // the way.
+        // cells (keep the held token's if it made it in), then either
+        // keep it committed -- truncating the batch to its row so a
+        // later /continue samples valid logits -- or, if no verify
+        // cell survived, drop it from the tracker (it has no KV cell)
+        // and empty the batch so /continue cannot sample stale logits.
+        // MTP may have been invalidated by the hook along the way.
         if (!llama_memory_seq_rm(llama_get_memory(ctx_), 0, n_past_, -1)) {
           // The rollback itself failed (hybrid model: the
           // recurrent state can't be restored to n_past_ -- the
@@ -1180,8 +1199,8 @@ TokenGenerator::Result TokenGenerator::generate() {
           // continue from inconsistent hybrid state.  Rebuild the
           // committed prefix from scratch (clear + re-decode; the
           // mirror rebuilds via the hook) and end the turn, like
-          // the mismatch-path fallback.  d1 was origin-matched,
-          // so it is committed in the re-decoded prefix.
+          // the mismatch-path fallback.  The held token was already
+          // emitted, so it is committed in the re-decoded prefix.
           diag("MTP: verify-abort rollback failed; regenerating KV cache", "\033[31m");
           if (spec_rollback_redecode()) {
             batch_.clear();
@@ -1210,30 +1229,8 @@ TokenGenerator::Result TokenGenerator::generate() {
         early_exit = true;
         break;
       }
-      if (spec_verify_rows_ > 0) {
-        // Sampling of the verify rows starts next iteration
-        // (spec_verify_row_ = 0, spec_in_progress_ already true).
-      } else {
-        // k = 1: no verify rows; the next sample (from the d1 row)
-        // is a free bonus token.
-        spec_in_progress_ = false;
-        spec_bonus_pending_ = true;
-        spec_round_complete_pending_ = true;
-      }
-    } else if (spec_round_complete_pending_) {
-      // The bonus token was just fed: the round is complete.
-      spec_round_complete_pending_ = false;
-      if (g_mtp) g_mtp->note_round(1 + spec_verify_rows_ + 1);
-    } else if (!spec_in_progress_ && !spec_bonus_pending_ && !spec_verify_pending_ &&
-               batch_.size() == 1 && g_mtp && g_mtp->can_draft()) {
-      // Set up the next round: draft the tokens right after the row
-      // just fed (the mirror hook updated the mirror during that feed,
-      // with MTP logits on the last row).
-      auto drafts = g_mtp->draft();
-      if (!drafts.empty()) {
-        spec_draft_ = std::move(drafts);
-        spec_origin_pending_ = true;
-      }
+      // Verify-row sampling starts next iteration (spec_verify_row_ = 0,
+      // spec_in_progress_ already true).
     }
 
     // Fire the FUNC_START hook after the feed+decode: n_past is exactly
@@ -1259,75 +1256,12 @@ TokenGenerator::Result TokenGenerator::generate() {
     // call completed mid-round, EOG end-of-turn, interrupt, timeout, context
     // exhaustion), roll back any uncommitted draft cells and close the round
     // so the KV/tracker state is exactly the committed prefix.
-  if (spec_verify_pending_ || spec_in_progress_ || spec_bonus_pending_ ||
+  // spec_verify_pending_ needs no case here: it is armed and consumed within
+  // one iteration (the round start feeds, then the batch decodes), and its
+  // feed is a no-decode commit that cannot fail, so no break can land while
+  // it is set.
+  if (spec_in_progress_ || spec_bonus_pending_ ||
       spec_round_complete_pending_ || spec_origin_pending_) {
-    if (spec_verify_pending_) {
-      // The origin matched but the verify batch never decoded: the loop
-      // exited before the post-feed advancement that consumes
-      // spec_verify_pending_.  Two states are possible, distinguished by
-      // the KV position (the committed case advanced n_past_ and the
-      // tracker past the last decoded row):
-      //
-      // COMMITTED (n_past_ == KVmax + 2): a break that lands AFTER
-      // feed_token's no-feed commit -- tool call completed, canary
-      // double-open, or the silent-loop abort -- left d1 in the tracker
-      // without a KV cell.  Give it its cell with a single-row decode:
-      // position n_past_-1 is new, so this is a plain decode and the
-      // recurrent state lands in lockstep.  The emitted context (a tool
-      // call included) stays complete.  Clearing spec_verify_pending_
-      // makes the accounting below credit the round's one committed
-      // token (the note_round(1 + spec_committed_verify_) branch).
-      //
-      // UNCOMMITTED (n_past_ <= KVmax + 1): the break (the
-      // thinking-simulation tripwire) landed between the origin
-      // comparison and feed_token, so n_past_ and the tracker do not
-      // include d1.  Discard the round like a mismatch: no decode
-      // (decoding d1 at n_past_-1 would collide with the last committed
-      // row -- an M-RoPE model rejects a position the KV cache already
-      // holds) and no rollback.  The context stays exactly at the
-      // committed prefix (KV max = n_past_-1), the tripwire token
-      // discarded along with the draft; the verify batch never decoded,
-      // so no stale cells exist.  spec_verify_pending_ stays set so the
-      // round accounting below classifies the state (note_round(0)); the
-      // final reset clears it.
-      const llama_pos kvmax = llama_memory_seq_pos_max(llama_get_memory(ctx_), 0);
-      if (n_past_ > (int)kvmax + 1) {
-        spec_verify_pending_ = false;
-        spec_in_progress_ = false;
-        batch_.clear();
-        batch_.add(spec_draft_[0], n_past_ - 1, 0, true);
-        if (!handle_llama_decode_error(ctx_, batch_)) {
-          // The decode failed (KV exhausted or aborted): the batch may
-          // have written d1's cell.  Roll it back (drops a partially
-          // written cell if any) and drop d1 from the tracker so
-          // tracker == KV == n_past_ holds again.  spec_verify_pending_
-          // stays set: the round committed nothing, so the accounting
-          // below takes the note_round(0) branch.
-          n_past_--;
-          if (out_tokens_) out_tokens_->pop_back();
-          if (!llama_memory_seq_rm(llama_get_memory(ctx_), 0, n_past_, -1)) {
-            // The rollback itself failed (hybrid model: the recurrent
-            // state can't be restored to n_past_ -- the per-token
-            // snapshot window doesn't cover it).  Rebuild the committed
-            // prefix from scratch (clear + re-decode; the mirror
-            // rebuilds via the hook) and end the turn.
-            diag("MTP: abort rollback failed; regenerating KV cache", "\033[31m");
-            if (!spec_rollback_redecode()) early_exit = true;
-          }
-          spec_bonus_pending_ = false;
-          spec_round_complete_pending_ = false;
-          spec_draft_.clear();
-          early_exit = true;
-        } else {
-          spec_bonus_pending_ = false;
-          spec_round_complete_pending_ = false;
-          spec_draft_.clear();
-        }
-      } else {
-        spec_in_progress_ = false;
-        spec_draft_.clear();
-      }
-    }
     // Stale verify cells exist only when the verify batch was decoded
     // but not all of its rows were committed (n_past_ is behind the
     // verify batch tail).  An empty range (nothing decoded, or all
@@ -1354,18 +1288,13 @@ TokenGenerator::Result TokenGenerator::generate() {
         g_mtp->on_origin_mismatch();
       }
       if (spec_round_complete_pending_) {
-        // Bonus was pending but never fed (break before its feed).
+        // The bonus was sampled but the round never closed: same count the
+        // round start would have given it.
         g_mtp->note_round(1 + spec_verify_rows_);
-      } else if (spec_verify_pending_) {
-        // Uncommitted origin (tripwire break between comparison and
-        // feed): the round committed nothing -- the origin match was
-        // already counted in the comparison.
-        g_mtp->note_round(0);
       } else {
-        // A round left at the origin (spec_origin_pending_: the turn
-        // ended before the comparison block ran) committed its one
-        // fed token.  (A top-of-loop exit before the origin sample
-        // overcounts by one -- rare, and the harmless direction.)
+        // The round's held token plus every draft row that matched.  (A
+        // top-of-loop exit before the first verify sample overcounts by one
+        // -- rare, and the harmless direction.)
         g_mtp->note_round(1 + spec_committed_verify_);
       }
       g_mtp->on_abort(spec_committed_verify_, spec_verify_rows_);
@@ -1376,7 +1305,6 @@ TokenGenerator::Result TokenGenerator::generate() {
     spec_origin_pending_ = false;
     spec_verify_row_ = 0;
     spec_committed_verify_ = 0;
-    spec_draft_idx_ = 0;
     spec_draft_.clear();
   }
 

@@ -445,6 +445,21 @@ int main(int argc, char ** argv) {
 
   auto mparams = llama_model_default_params();
 
+  // KV-cache types: override via LIM_CACHE_TYPE_K / LIM_CACHE_TYPE_V, the MTP
+  // mirror's via LIM_MTP_KV_TYPE. Accepted values: F16, Q4_0, Q5_0, Q5_1,
+  // Q8_0, Q8_1 (default Q8_0)
+  auto parse_kv_type = [](const char* env, ggml_type fallback) -> ggml_type {
+    if (!env || !env[0]) return fallback;
+    if (strcmp(env, "F16") == 0) return GGML_TYPE_F16;
+    if (strcmp(env, "Q4_0") == 0) return GGML_TYPE_Q4_0;
+    if (strcmp(env, "Q5_0") == 0) return GGML_TYPE_Q5_0;
+    if (strcmp(env, "Q5_1") == 0) return GGML_TYPE_Q5_1;
+    if (strcmp(env, "Q8_0") == 0) return GGML_TYPE_Q8_0;
+    if (strcmp(env, "Q8_1") == 0) return GGML_TYPE_Q8_1;
+    cerr << "Warning: unknown KV-cache type value '" << env << "', using default." << endl;
+    return fallback;
+  };
+
   // --- MTP speculative decoding (LIM_MTP=1) ---
   // Two modes:
   //   1. Embedded MTP: the main model contains nextn tensors -- set
@@ -460,10 +475,12 @@ int main(int argc, char ** argv) {
   bool mtp_use_sidecar = false;
   int mtp_draft_len = 4;
   int mtp_draft_batch = 128;
+  ggml_type mtp_kv_type = GGML_TYPE_Q8_0;
   {
     const char* env = getenv("LIM_MTP");
     const bool wanted = (env != nullptr && atoi(env) == 1) && chatbot_mode == 0;
     if (wanted) {
+      mtp_kv_type = parse_kv_type(getenv("LIM_MTP_KV_TYPE"), GGML_TYPE_Q8_0);
       const char* env_d = getenv("LIM_MTP_DRAFT");
       if (env_d != nullptr && strlen(env_d) > 0) {
         int v = atoi(env_d);
@@ -567,19 +584,6 @@ int main(int argc, char ** argv) {
     }
   }
 
-  // KV-cache types: override via LIM_CACHE_TYPE_K / LIM_CACHE_TYPE_V
-  // Accepted values: F16, Q4_0, Q5_0, Q5_1, Q8_0, Q8_1 (default Q8_0)
-  auto parse_kv_type = [](const char* env, ggml_type fallback) -> ggml_type {
-    if (!env || !env[0]) return fallback;
-    if (strcmp(env, "F16") == 0) return GGML_TYPE_F16;
-    if (strcmp(env, "Q4_0") == 0) return GGML_TYPE_Q4_0;
-    if (strcmp(env, "Q5_0") == 0) return GGML_TYPE_Q5_0;
-    if (strcmp(env, "Q5_1") == 0) return GGML_TYPE_Q5_1;
-    if (strcmp(env, "Q8_0") == 0) return GGML_TYPE_Q8_0;
-    if (strcmp(env, "Q8_1") == 0) return GGML_TYPE_Q8_1;
-    cerr << "Warning: unknown LIM_CACHE_TYPE value '" << env << "', using default." << endl;
-    return fallback;
-  };
   cparams.type_k = parse_kv_type(getenv("LIM_CACHE_TYPE_K"), GGML_TYPE_Q8_0);
   cparams.type_v = parse_kv_type(getenv("LIM_CACHE_TYPE_V"), GGML_TYPE_Q8_0);
 
@@ -803,7 +807,7 @@ int main(int argc, char ** argv) {
     }
     if (mtp_enabled) {
       llama_model* draft_model = mtp_use_sidecar ? model_mtp : model;
-      g_mtp = MtpSpeculator::create(ctx, draft_model, cparams, mtp_draft_len, mtp_draft_batch);
+      g_mtp = MtpSpeculator::create(ctx, draft_model, cparams, mtp_draft_len, mtp_draft_batch, mtp_kv_type);
       if (!g_mtp) {
         mtp_enabled = false;
         if (model_mtp) { llama_model_free(model_mtp); model_mtp = nullptr; }
