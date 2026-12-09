@@ -376,7 +376,6 @@ TokenGenerator::Result TokenGenerator::generate() {
       // this same generated_text_ (the EOG piece is not appended yet).
       // A raw re-search here would match prose tokens inside the
       // (closed) thinking block and mis-pair them with a real call.
-      size_t active_ts = tool_start_;
       bool inside_unclosed_tool = (tool_start_ != string::npos && tool_end_ == string::npos);
 
       int poll_iter_used = 0;
@@ -469,11 +468,14 @@ TokenGenerator::Result TokenGenerator::generate() {
             message("\033[31m[System: Premature End-Of-Turn detected after polling timeout. Auto-recovering tags...]\033[0m\n");
             cout.flush();
           }
-          // Drop a truncated closing tag (TAG_OPEN + '/') at the end before
+          // Drop a truncated closing tag (a FUNC_END prefix) at the end before
           // appending the forced one.
-          size_t trailing_slash = generated_text_.rfind(string(1, TAG_OPEN) + "/");
-          if (trailing_slash != string::npos && trailing_slash > active_ts) {
-            generated_text_.erase(trailing_slash);
+          const size_t fe_len = strlen(FUNC_END);
+          for (size_t n = std::min(fe_len - 1, generated_text_.length()); n > 0; --n) {
+            if (generated_text_.compare(generated_text_.length() - n, n, FUNC_END, 0, n) == 0) {
+              generated_text_.erase(generated_text_.length() - n);
+              break;
+            }
           }
           string forced_close = "\n" + string(FUNC_END) + "\n";
           generated_text_ += forced_close;

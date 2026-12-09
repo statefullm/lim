@@ -4,19 +4,29 @@
 
 namespace Tokens {
 // --- Tag Delimiters ---
-// The two characters that shape every tag: TAG_OPEN opens one (a function
-// call, a parameter, or the bare "@name@" alias) and TAG_CLOSE terminates a
-// tag's name and closes it.  The angle-bracket protocol this replaces opened
-// with '<' and closed with '>'; the @ protocol uses '@' on both sides.
-// Parsers and tools build every tag shape from these two characters, never
-// from literals, so flipping the protocol is an edit here plus the four
-// markers below -- and the asserts after PARAM_NAMES catch a half-flip.
-constexpr char TAG_OPEN  = '@';
-constexpr char TAG_CLOSE = '@';
+// Two delimiter pairs.  FUNC_OPEN/FUNC_CLOSE shape the function tag
+// (<function= ... </function>); TAG_OPEN/TAG_CLOSE shape every parameter tag
+// (@parameter= ... @/parameter@) and the bare "@name@" alias.  Parsers and
+// tools build every tag shape from these characters, never from literals, so
+// flipping either protocol is an edit here plus the markers below -- and the
+// asserts after PARAM_NAMES catch a half-flip.
+//
+// The function tag's NAME spans everything up to its close: the tool name,
+// then the parameter tags.  The tool name is therefore the front of NAME up
+// to the first TAG_CLOSE -- the '@' that opens the first parameter -- which
+// is why the parsers search for TAG_CLOSE, not FUNC_CLOSE, to end it.  The
+// parameters are TAG-delimited so that NAME holds exactly one FUNC_CLOSE;
+// angle-bracketed parameters would put one inside NAME, and the single close
+// would need nesting to resolve.  (A value containing a FUNC_CLOSE does end
+// NAME early, but always after that cut, so the name is unaffected.)
+constexpr char FUNC_OPEN  = '<';
+constexpr char FUNC_CLOSE = '>';
+constexpr char TAG_OPEN   = '@';
+constexpr char TAG_CLOSE  = '@';
 
 // --- Tool Calling Schema ---
-constexpr const char* FUNC_START = "@function=";
-constexpr const char* FUNC_END   = "@/function@";
+constexpr const char* FUNC_START = "<function=";
+constexpr const char* FUNC_END   = "</function>";
 
 // --- Parameter Schema ---
 constexpr const char* PARAM_START = "@parameter=";
@@ -30,12 +40,13 @@ static constexpr const char* const PARAM_NAMES[] = {
   "paths", "path", "content", "old", "new", "text", "begin", "end", "command", "query"
 };
 
-// The markers must open with TAG_OPEN and the closing markers must end with
-// TAG_CLOSE: a delimiter flip that missed one would leave the parser and the
-// model speaking different protocols.
-static_assert(FUNC_START[0] == TAG_OPEN && PARAM_START[0] == TAG_OPEN &&
-              FUNC_END[0] == TAG_OPEN && PARAM_END[0] == TAG_OPEN);
-static_assert(FUNC_END[strlen(FUNC_END) - 1] == TAG_CLOSE &&
+// Each opening marker must start with its pair's opening character and each
+// closing marker must end with that pair's closing character: a flip that
+// missed one would leave the parser and the model speaking different
+// protocols.
+static_assert(FUNC_START[0] == FUNC_OPEN && PARAM_START[0] == TAG_OPEN &&
+              FUNC_END[0] == FUNC_OPEN && PARAM_END[0] == TAG_OPEN);
+static_assert(FUNC_END[strlen(FUNC_END) - 1] == FUNC_CLOSE &&
               PARAM_END[strlen(PARAM_END) - 1] == TAG_CLOSE);
 
 // --- Escape Characters ---

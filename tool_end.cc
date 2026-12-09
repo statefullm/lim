@@ -14,7 +14,7 @@ using namespace Tokens;
 // alias) is shorter than PARAM_END.
 static constexpr size_t TOOL_END_MAX_MARK = strlen(PARAM_END);
 // The incomplete FUNC_END the fallback searches for: FUNC_END minus its
-// closing TAG_CLOSE.
+// closing FUNC_CLOSE.
 static constexpr size_t TOOL_END_PARTIAL_LEN = strlen(FUNC_END) - 1;
 
 // Find tool call end robustly, handling malformed closing tags, nested FUNC_START in content,
@@ -123,18 +123,18 @@ size_t find_tool_end_robust(const string& text, size_t from_pos, bool* out_in_pa
     }
     if (pp + partial.length() < text.length()) {
       char next_c = text[pp + partial.length()];
-      if (next_c == TAG_CLOSE) {
+      if (next_c == FUNC_CLOSE) {
         if (out_in_parameter) *out_in_parameter = in_parameter;
         return pp;
       }
-      size_t garbage_end = text.find(TAG_CLOSE, pp + partial.length());
+      size_t garbage_end = text.find(FUNC_CLOSE, pp + partial.length());
       if (garbage_end != string::npos) {
         if (out_in_parameter) *out_in_parameter = in_parameter;
         return pp + partial.length();
       }
-      // Partial match with no TAG_CLOSE after it -- the model clearly intended
+      // Partial match with no FUNC_CLOSE after it -- the model clearly intended
       // to close the tag but produced garbage instead.  Accept as completed so
-      // the caller can repair the missing TAG_CLOSE and break out of the loop.
+      // the caller can repair the missing FUNC_CLOSE and break out of the loop.
       if (out_in_parameter) *out_in_parameter = in_parameter;
       return pp + partial.length();
     }
@@ -150,9 +150,9 @@ size_t find_tool_end_robust(const string& text, size_t from_pos, bool* out_in_pa
 void repair_malformed_tool_end(string& text, size_t pos) {
   if (pos >= text.length()) return;
   char next_c = text[pos];
-  if (next_c == TAG_CLOSE) return;
-  size_t garbage_end = text.find(TAG_CLOSE, pos);
-  const string close_tag(1, TAG_CLOSE);
+  if (next_c == FUNC_CLOSE) return;
+  size_t garbage_end = text.find(FUNC_CLOSE, pos);
+  const string close_tag(1, FUNC_CLOSE);
   if (garbage_end == string::npos) {
     text.insert(pos, close_tag);
     return;
@@ -170,7 +170,7 @@ bool ToolEndScanner::scan(const string& text) {
   // it is still undetermined (the tail matches a proper FUNC_START prefix)
   // no complete marker can start at or after from_pos_ (the undetermined
   // region is a proper FUNC_START prefix, and no byte of FUNC_START after
-  // its first is a TAG_OPEN), so the scans below are no-ops until it
+  // its first is a FUNC_OPEN), so the scans below are no-ops until it
   // resolves.
   if (!skip_done_) {
     const size_t fs_len = strlen(FUNC_START);
@@ -280,12 +280,12 @@ bool ToolEndScanner::scan(const string& text) {
     fallback_pos_ = max(fallback_pos_, tail_p);
     return false;
   }
-  // The reference's return rules (the garbage-TAG_CLOSE search it performs
+  // The reference's return rules (the garbage-FUNC_CLOSE search it performs
   // there has no effect on the returned position).
-  if (pp + TOOL_END_PARTIAL_LEN < len && text[pp + TOOL_END_PARTIAL_LEN] == TAG_CLOSE) {
-    tool_end_ = pp;  // the TAG_CLOSE completes a full FUNC_END
+  if (pp + TOOL_END_PARTIAL_LEN < len && text[pp + TOOL_END_PARTIAL_LEN] == FUNC_CLOSE) {
+    tool_end_ = pp;  // the FUNC_CLOSE completes a full FUNC_END
   } else {
-    // Garbage before the TAG_CLOSE, no TAG_CLOSE at all, or the partial at
+    // Garbage before the FUNC_CLOSE, no FUNC_CLOSE at all, or the partial at
     // the end of the text: accept at the partial's end; the caller repairs.
     tool_end_ = pp + TOOL_END_PARTIAL_LEN;
   }
