@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstring>  // strlen, for the marker/delimiter consistency asserts
+#include <string>   // std::string, for FUNC_START_ALT
 
 namespace Tokens {
 // --- Tag Delimiters ---
@@ -31,6 +32,10 @@ constexpr const char* FUNC_END   = "</function>";
 // --- Parameter Schema ---
 constexpr const char* PARAM_START = "@parameter=";
 constexpr const char* PARAM_END   = "@/parameter@";
+
+// A tool-call opener the model leaks above a call; the pair with FUNC_START.
+constexpr const char* SPURIOUS_TAG = "<tool_call>\n";
+inline const std::string FUNC_START_ALT(std::string(SPURIOUS_TAG) + FUNC_START);
 
 // Every parameter name in the tool protocol (must match tool_specs in
 // tools.cc).  Single source of truth for the bare @name@ fallback (the

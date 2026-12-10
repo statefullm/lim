@@ -936,18 +936,24 @@ TokenGenerator::Result TokenGenerator::generate() {
 
       // Only check the last N characters for tag prefixes via a small window.
       // Avoids touching the potentially-megabyte generated_text_ on every token.
+      // FUNC_START_ALT holds a leaked opener while its call forms; the longest
+      // partial is the one withheld, since the first would release it.
       {
-        size_t max_tag_len = max(fstart.length(), tstart.length());
-        if (generated_text_.length() >= max_tag_len) {
-          string_view tail(generated_text_.data() + generated_text_.length() - max_tag_len, max_tag_len);
-          for (size_t len = 1; len <= max_tag_len; ++len) {
-            if ((tail.length() >= len && tail.compare(tail.length() - len, len, fstart.data(), len) == 0) ||
-                (tail.length() >= len && tail.compare(tail.length() - len, len, tstart.data(), len) == 0)) {
-              safe_len = generated_text_.length() - len;
+        const string_view tags[] = {fstart, tstart, FUNC_START_ALT};
+        size_t max_tag_len = 0;
+        for (const string_view& t : tags) max_tag_len = max(max_tag_len, t.length());
+        size_t partial = 0;
+        const size_t limit = min(max_tag_len, generated_text_.length());
+        for (size_t len = 1; len <= limit; ++len) {
+          const string_view tail(generated_text_.data() + generated_text_.length() - len, len);
+          for (const string_view& t : tags) {
+            if (tail.compare(0, len, t.data(), len) == 0) {
+              partial = len;
               break;
             }
           }
         }
+        if (partial) safe_len = min(safe_len, generated_text_.length() - partial);
       }
 
       if (safe_len > print_pos_) {
@@ -1339,6 +1345,16 @@ TokenGenerator::Result TokenGenerator::generate() {
 
   // Build result
   Result result;
+  // Drop a leaked opener sitting directly above a completed call, and rebase
+  // the call's offsets onto the shortened text.
+  const size_t spurious_len = strlen(SPURIOUS_TAG);
+  if (tool_start_ != string::npos && tool_end_ != string::npos &&
+      tool_start_ >= spurious_len &&
+      generated_text_.compare(tool_start_ - spurious_len, spurious_len, SPURIOUS_TAG) == 0) {
+    generated_text_.erase(tool_start_ - spurious_len, spurious_len);
+    tool_start_ -= spurious_len;
+    tool_end_ -= spurious_len;
+  }
   result.text = generated_text_;
   result.token_count = t_count_;
   result.tool_start = tool_start_;
