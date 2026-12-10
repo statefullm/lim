@@ -92,9 +92,17 @@
         }
         .connected { background-color: #28a745; color: black; font-weight: bold; }
         .disconnected { background-color: #dc3545; color: white; }
-        /* Speaker icon (below the export arrow, shown while the speech gate
-           is on) */
-        .audio-state { font-size: 0.85em; line-height: 1; }
+        /* Speaker icon (below the export arrow): always shown, and clickable
+           -- it asks lim for the opposite audio state, the same thing
+           /audio on|off does.  Styled as a bare button like .export-btn. */
+        .audio-state {
+            padding: 0;
+            background: none;
+            border: none;
+            font-size: 0.85em;
+            line-height: 1;
+            cursor: pointer;
+        }
 
         /* Export button */
         .export-btn {
@@ -226,7 +234,7 @@
             <button class="export-btn" title="Export session as HTML">
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#4ade69" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v13"/><polyline points="7 11 12 16 17 11"/><path d="M4 21h16"/></svg>
             </button>
-            <span id="audioState" class="audio-state" title="Audio output: on" style="display:none"></span>
+            <button id="audioState" class="audio-state" type="button" title="Audio output: off (click to turn on)"></button>
         </div>
     </div>
     <div id="output"></div>

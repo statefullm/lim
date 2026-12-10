@@ -30,6 +30,13 @@ FIFO_PATH = os.path.join(LIM_CONFIG_DIR, "lim.fifo")
 # request only then).
 EVENTS_PATH = os.path.join(LIM_CONFIG_DIR, "lim.events")
 
+# The browser -> lim command FIFO: the viewer's audio requests, relayed
+# verbatim to lim (one byte per request, the state absolute -- see
+# _write_audio_request).  The server never applies a request itself: lim
+# owns the audio state and the /audio semantics, so a click has to come
+# back around through it to do exactly what /audio on|off does.
+CMDS_PATH = os.path.join(LIM_CONFIG_DIR, "lim.cmds")
+
 # Configurable port via environment variable (default: 8765)
 LIM_PORT = int(os.environ.get('LIM_PORT', '8765'))
 
@@ -148,6 +155,12 @@ SEG_AUDIO_STATE = '\x13'
 # SEG_AUDIO_STATE it never rides the lim -> server FIFO, so it is NOT in
 # SEG_PREFIXES (the consumer would split LLM text on it).
 SEG_AUDIO_PARA  = '\x14'
+# Browser -> lim audio requests, one byte each on lim.cmds.  The state is
+# absolute (never a flip), so a repeat click or a second tab cannot leave
+# lim and the viewer disagreeing about what was asked for.  Must match
+# SEG_AUDIO_CMD_ON/OFF in output.cc.
+CMD_AUDIO_ON  = '\x15'
+CMD_AUDIO_OFF = '\x16'
 SEG_PREFIXES = (SEG_RELOAD, SEG_LLM_TEXT, SEG_TOOL_LABEL, SEG_HTML,
                 SEG_SPEED, SEG_THINK, SEG_TURN_END, SEG_AUDIO, SEG_NOTIFY)
 
@@ -818,6 +831,43 @@ def _audio_off():
     _broadcast_audio_state()  # gate closed: the icon hides
 
 
+async def _apply_audio_on():
+    """Open the speech gate -- the /audio on path.  Shared by lim's SEG_AUDIO
+    'on' and a viewer's icon click, so both take the same route: re-sync out of
+    a pause, load the current session's voice, and broadcast the state that
+    moves every viewer's icon.  Idempotent: a repeat while the gate is open
+    does nothing."""
+    global _audio_on, TTS_VOICE, _paused, _cont_ends
+    _cont_ends = 0  # an explicit toggle, not a continuation
+    if _paused:
+        # Explicit toggle: re-sync to the fresh turn -- the paused
+        # remainder is released unspoken (the display catches up),
+        # not re-spoken.  The browser's queue holds its side: the
+        # off flushes it to plain text BEFORE the hold's verbatim
+        # release (the queue content precedes the hold's).
+        _paused = False
+        _audio_on = False
+        _broadcast(SEG_AUDIO, 'off')
+        _flush_hold()
+    if not _audio_on:
+        # The current session's voice: a new lim may have picked a
+        # different one, and the model may still be loaded from an
+        # earlier session.
+        TTS_VOICE = _tts_voice()
+        if await _ensure_tts(asyncio.get_running_loop()):
+            _audio_on = True
+            _broadcast_audio_state()  # the icon appears
+        else:
+            _broadcast(SEG_HTML,
+                       '<div style="margin:12px 0;padding:10px 15px;'
+                       'background-color:#3a1e1e;border-left:4px solid #f48771;'
+                       'border-radius:6px;color:#f48771;">'
+                       'Audio unavailable: the TTS model or its Python '
+                       'dependency (kokoro-onnx) could not be loaded by '
+                       'limServer. Check the server output for details.'
+                       '</div>')
+
+
 async def _on_audio_toggle(payload, queue):
     """SEG_AUDIO handler: the audio-state commands from lim (/audio
     on|off, plus the interrupted-turn pause and the /continue resume).
@@ -837,34 +887,7 @@ async def _on_audio_toggle(payload, queue):
     global _audio_on, TTS_VOICE, _paused, _cont_ends
     loop = asyncio.get_running_loop()
     if payload == 'on':
-        _cont_ends = 0  # an explicit toggle, not a continuation
-        if _paused:
-            # Explicit toggle: re-sync to the fresh turn -- the paused
-            # remainder is released unspoken (the display catches up),
-            # not re-spoken.  The browser's queue holds its side: the
-            # off flushes it to plain text BEFORE the hold's verbatim
-            # release (the queue content precedes the hold's).
-            _paused = False
-            _audio_on = False
-            _broadcast(SEG_AUDIO, 'off')
-            _flush_hold()
-        if not _audio_on:
-            # The current session's voice: a new lim may have picked a
-            # different one, and the model may still be loaded from an
-            # earlier session.
-            TTS_VOICE = _tts_voice()
-            if await _ensure_tts(loop):
-                _audio_on = True
-                _broadcast_audio_state()  # the icon appears
-            else:
-                _broadcast(SEG_HTML,
-                           '<div style="margin:12px 0;padding:10px 15px;'
-                           'background-color:#3a1e1e;border-left:4px solid #f48771;'
-                           'border-radius:6px;color:#f48771;">'
-                           'Audio unavailable: the TTS model or its Python '
-                           'dependency (kokoro-onnx) could not be loaded by '
-                           'limServer. Check the server output for details.'
-                           '</div>')
+        await _apply_audio_on()
     elif payload == 'resume':
         # A /continue after an interrupted turn: reopen the gate and
         # KEEP the held remainder -- the next _release sends it before
@@ -982,6 +1005,31 @@ def _write_displayed():
         return
     try:
         os.write(_events_fd, b'D')
+    except OSError:
+        pass
+
+
+# The browser -> lim command FIFO fd (lim.cmds): the viewer's audio
+# requests.  Opened O_RDWR for the same reason as _events_fd (the server
+# always holds a write end, so the open succeeds before any lim exists).
+_cmds_fd = None
+
+
+def _write_audio_request(on):
+    """One byte on lim.cmds: the viewer's audio request, relayed verbatim.
+
+    The server does NOT apply it.  lim owns the audio state and the /audio
+    semantics, so the request has to come back around through lim to do
+    exactly what /audio on|off does -- same state change, same log entry,
+    and the resulting SEG_AUDIO_STATE broadcast is what updates every
+    viewer's icon.  A write with no reader (lim gone) is EPIPE, swallowed:
+    the click is lost and the icon keeps showing the state lim last
+    reported, which is the truthful one."""
+    if _cmds_fd is None:
+        return
+    try:
+        os.write(_cmds_fd,
+                 (CMD_AUDIO_ON if on else CMD_AUDIO_OFF).encode('ascii'))
     except OSError:
         pass
 
@@ -1253,16 +1301,33 @@ async def websocket_handler(request):
         pass
 
     try:
-        # The browser sends one message type: "D<n>" (the n-th turn's
+        # The browser sends two message types: "D<n>" (the n-th turn's
         # last paragraph has reached its page -- the turn-displayed
-        # uplink, _on_browser_displayed).  The loop blocks until the
-        # connection closes, which drives the finally below.
+        # uplink, _on_browser_displayed) and "Aon"/"Aoff" (the speaker
+        # icon was clicked: relay the request to lim, which applies it the
+        # way /audio on|off does -- see _write_audio_request).  Exact
+        # matches only, so a malformed or future uplink is ignored.  The
+        # loop blocks until the connection closes, which drives the
+        # finally below.
         async for msg in ws:
-            if msg.type == web.WSMsgType.TEXT and msg.data.startswith('D'):
+            if msg.type != web.WSMsgType.TEXT:
+                continue
+            if msg.data.startswith('D'):
                 try:
                     _on_browser_displayed(int(msg.data[1:]))
                 except ValueError:
                     pass  # malformed uplink: ignore it
+            elif msg.data == 'Aon':
+                # Apply here as well as relaying to lim: the gate is what
+                # paces the text (each paragraph is released only after its
+                # synthesis), so waiting for lim would leave the stream slow
+                # until the turn ended.  Awaited rather than tasked so a
+                # following click cannot overtake the model load.
+                await _apply_audio_on()
+                _write_audio_request(True)
+            elif msg.data == 'Aoff':
+                _audio_off()
+                _write_audio_request(False)
     except Exception as e:
         print(f"[ERROR] WebSocket handler exception: {e}")
         raise
@@ -1440,6 +1505,21 @@ async def main():
     else:
         try:
             os.fchmod(_events_fd, 0o660)
+        except OSError:
+            pass
+
+    # The command FIFO (lim.cmds, browser -> lim): the viewer's audio
+    # requests, relayed by _write_audio_request.  Same open contract.
+    global _cmds_fd
+    try:
+        if not os.path.exists(CMDS_PATH):
+            os.mkfifo(CMDS_PATH, 0o660)
+        _cmds_fd = os.open(CMDS_PATH, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        _cmds_fd = None
+    else:
+        try:
+            os.fchmod(_cmds_fd, 0o660)
         except OSError:
             pass
 

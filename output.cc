@@ -27,6 +27,13 @@ const char SEG_TURN_NOTIFY = '\x09'; // Turn-displayed request: the server
                                      // replies on lim.events once the turn's
                                      // last segment has reached the browser
 
+// --- Browser Command Constants ---
+// One byte per request on lim.cmds, the state absolute (never a flip): a
+// repeat click or a second tab cannot leave lim and the viewer disagreeing
+// about what was asked for.
+const char SEG_AUDIO_CMD_ON  = '\x15';
+const char SEG_AUDIO_CMD_OFF = '\x16';
+
 // --- FIFO / Pipe Management ---
 int pipe_fd = -1;
 static string g_fifo_path;
@@ -39,6 +46,14 @@ const char* FIFO_PATH = nullptr;  // set in init_output_stream()
 // reads as EOF, which fails open to the prompt.
 int events_fd = -1;
 static string g_events_path;
+
+// The browser -> lim command FIFO: the server relays a viewer's audio
+// request here (the viewer's only channel to lim).  Kept separate from
+// lim.events, whose bytes are unambiguously the turn-displayed reply and
+// are drained as stale on open -- a request mixed in there would either
+// wake a wait early or be silently dropped.
+int cmds_fd = -1;
+static string g_cmds_path;
 
 // --- Output Mode Control ---
 bool g_browser_warning_suppressed = false;
@@ -118,6 +133,12 @@ void init_output_stream() {
   mkfifo(g_events_path.c_str(), 0660);
   ensure_events_fd();
 
+  // The command FIFO (lim.cmds): the viewer's audio requests.  Same
+  // bootstrap and lazy-retry contract as lim.events.
+  g_cmds_path = LIM_CONFIG_DIR + "/lim.cmds";
+  mkfifo(g_cmds_path.c_str(), 0660);
+  ensure_cmds_fd();
+
   atexit(session_exit_signal);
 }
 
@@ -139,6 +160,31 @@ int ensure_events_fd() {
     while (read(events_fd, &stale, 1) > 0) { }
   }
   return events_fd;
+}
+
+// (Re)open the command FIFO read end (see the declaration).  The stale
+// drain is what keeps a request left by a previous session -- or one the
+// viewer sent while no lim was reading -- from firing in this one.
+int ensure_cmds_fd() {
+  if (cmds_fd >= 0) return cmds_fd;
+  cmds_fd = open(g_cmds_path.c_str(), O_RDONLY | O_NONBLOCK);
+  if (cmds_fd >= 0) {
+    fchmod(cmds_fd, 0660);
+    char stale;
+    while (read(cmds_fd, &stale, 1) > 0) { }
+  }
+  return cmds_fd;
+}
+
+std::string poll_audio_request() {
+  if (ensure_cmds_fd() < 0) return "";
+  char c;
+  string want;
+  while (read(cmds_fd, &c, 1) > 0) {
+    if (c == SEG_AUDIO_CMD_ON) want = "on";
+    else if (c == SEG_AUDIO_CMD_OFF) want = "off";
+  }
+  return want;
 }
 
 static void ensure_pipe_open() {

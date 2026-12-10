@@ -1080,6 +1080,17 @@ private:
   // speech at the prompt (nothing to resume); a fresh prompt or an
   // explicit /audio releases it unspoken instead.
   void temp_mute_audio();
+  // The /audio on|off effect, shared by the terminal command and the
+  // browser icon so the two cannot drift.  announce prints the terminal
+  // line and is used only by the typed command: a click applies the same
+  // state change silently, so it can never interleave with generation
+  // output.  Returns false, applying nothing, when browser output is off.
+  bool apply_audio(bool on, bool announce);
+  // Drain browser-originated audio requests (lim.cmds) and apply them.
+  // Non-blocking; called where a tool call has just completed and in the
+  // prompt's input wait, so a request is applied as soon as lim can act
+  // without ever interrupting the work in flight.
+  void poll_browser_audio();
   bool process_tool_call();
   // One-shot tool-call correction cycle (step 8b).  Returns true only
   // when a handoff auto-continues the turn (the main loop keeps
@@ -1321,6 +1332,16 @@ string ChatSession::get_user_input() {
       fd_set fds;
       FD_ZERO(&fds);
       FD_SET(0, &fds);  // stdin
+      // The browser's audio requests (lim.cmds): a click at the prompt has
+      // to take effect at once, not on the next keystroke.
+      const int cmds_fd = ensure_cmds_fd();
+      // pselect takes the highest fd plus one, not a count, so this is
+      // cmds_fd + 1 and not 2 (a bare 2 would leave the FIFO unwatched).
+      int nfds = 1;
+      if (cmds_fd >= 0) {
+        FD_SET(cmds_fd, &fds);
+        nfds = cmds_fd + 1;
+      }
 
       // Use pselect with an empty signal mask so that SIGCONT (from fg)
       // and SIGINT (Ctrl+C) wake us immediately.  Blocks indefinitely --
@@ -1328,10 +1349,14 @@ string ChatSession::get_user_input() {
       sigset_t empty_mask;
       sigemptyset(&empty_mask);
 
-      int ret = pselect(1, &fds, nullptr, nullptr, nullptr, &empty_mask);
+      int ret = pselect(nfds, &fds, nullptr, nullptr, nullptr, &empty_mask);
       if (ret < 0) {
         if (errno == EINTR) continue;
         break;
+      }
+
+      if (cmds_fd >= 0 && FD_ISSET(cmds_fd, &fds)) {
+        poll_browser_audio();
       }
 
       if (ret > 0 && FD_ISSET(0, &fds)) {
@@ -1578,6 +1603,34 @@ void ChatSession::temp_mute_audio() {
   stream_audio("pause");
   log_entry("SYSTEM", "Audio output off");
   audio_suppressed_ = true;
+}
+
+// The /audio on|off effect (see the declaration).  audio_on_ is set here
+// so both callers land on the same state: the typed command has already
+// set it while parsing the argument, and the browser path has nowhere
+// else to set it.
+bool ChatSession::apply_audio(bool on, bool announce) {
+  if (!should_output_to_browser()) return false;
+  audio_on_ = on;
+  stream_audio(on ? "on" : "off");
+  audio_suppressed_ = false;  // the explicit toggle re-synced the server
+  // No console message when !announce: a browser click is not a typed
+  // /audio command, and its line would interleave with generation output
+  // (the log entry stays for the record, as with the interrupt mute).
+  log_entry("SYSTEM", string("Audio output ") + (on ? "on" : "off"));
+  if (announce) {
+    diag("Audio output " + string(on ? "enabled" : "disabled"), "\033[1;32m");
+  }
+  return true;
+}
+
+// Apply any browser-originated audio request (see the declaration).  The
+// state travels absolutely (one byte naming on or off, never a flip), so a
+// repeat click or a second tab cannot disagree with the first.
+void ChatSession::poll_browser_audio() {
+  const string want = poll_audio_request();
+  if (want.empty()) return;
+  apply_audio(want == "on", false);
 }
 
 // --- generate_response: invoke TokenGenerator and update state ---
@@ -1960,6 +2013,10 @@ bool ChatSession::process_tool_call() {
       ctx_, n_past_, cparams_,
       g_auto_continue_depth_, max_auto_continue_
       );
+
+    // A browser audio request that arrived during this tool call is applied
+    // here: the call has completed, so nothing in flight is interrupted.
+    poll_browser_audio();
 
     if (tool_result.should_auto_continue) {
       return true; // Signal to continue outer loop
@@ -3770,15 +3827,9 @@ bool ChatSession::run() {
       // limServer handles.  Audio needs the browser output path: with
       // LIM_OUTPUT=0/1 nothing reaches the server, so there is nothing to
       // speak.
-      if (!should_output_to_browser()) {
+      if (!apply_audio(audio_on_, true)) {
         diag("/audio: browser output is disabled (LIM_OUTPUT=0 or 1); the spoken audio needs it.", "\033[33m");
-        continue;
       }
-
-      stream_audio(audio_on_ ? "on" : "off");
-      audio_suppressed_ = false;  // the explicit toggle re-synced the server
-      log_entry("SYSTEM", string("Audio output ") + (audio_on_ ? "on" : "off"));
-      diag("Audio output " + string(audio_on_ ? "enabled" : "disabled"), "\033[1;32m");
       continue;
     }
     if (last_cmd_ == Command::REMIND) {

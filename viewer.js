@@ -3,19 +3,57 @@
         let speedInfo = '';
         let userScrolledAway = false;  // set when user scrolls up during generation
 
-        // Speaker icon below the export arrow (top-right controls):
-        // mirrors the server's speech state (SEG_AUDIO_STATE on/off),
-        // including the connect replay.  A plain display toggle on its
-        // own element, so the status text never shifts.  Whether the
-        // speech is audible (the autoplay-locked AudioContext) is a
-        // separate concern, reported by the status bar.
-        let audioState = 'off';
+        // Speaker icon below the export arrow (top-right controls): the
+        // audio state, and the control for it.  A click mutes or unmutes here
+        // at once and asks lim for the same thing -- the request rides
+        // "Aon"/"Aoff" to the server, which relays it to lim over lim.cmds --
+        // so lim acts at its next safe point.  The state always travels
+        // absolutely, never as a flip, so a repeat click or a second tab
+        // cannot disagree with the first.  Whether the speech is audible
+        // (the autoplay-locked AudioContext) is a separate concern, reported
+        // by the status bar.
+        let audioState = 'off';      // the state lim has confirmed (SEG_AUDIO_STATE)
+        let audioRequested = null;   // what the icon has just asked for, 'on' or
+                                     // 'off' (null: nothing pending).  The glyph and
+                                     // the playback gate follow it, so a click is
+                                     // visible and a mute audible at once.
+                                     // audioState itself is never changed here, so
+                                     // the pump's release and the turn-displayed
+                                     // uplink keep their exact meaning and the
+                                     // deferred prompt stays correct.  A broadcast
+                                     // clears it, so the terminal stays
+                                     // authoritative.
         const audioIcon = document.getElementById('audioState');
-        // Speaker glyph, built from the escape so this file stays ASCII.
-        audioIcon.textContent = '\u{1F50A}';
-        function applyAudioIcon() {
-            audioIcon.style.display = (audioState === 'on') ? '' : 'none';
+        // Speaker glyphs, built from escapes so this file stays ASCII.
+        const AUDIO_ICON_ON  = '\u{1F50A}';  // loud speaker
+        const AUDIO_ICON_OFF = '\u{1F507}';  // muted speaker
+        function audioShown() {
+            return (audioRequested !== null) ? audioRequested : audioState;
         }
+        function applyAudioIcon() {
+            const shown = audioShown();
+            const on = (shown === 'on');
+            audioIcon.textContent = on ? AUDIO_ICON_ON : AUDIO_ICON_OFF;
+            const tip = 'Audio output: ' + shown +
+                        ' (click to turn ' + (on ? 'off' : 'on') + ')';
+            audioIcon.title = tip;
+            audioIcon.setAttribute('aria-label', tip);
+        }
+        audioIcon.addEventListener('click', function () {
+            if (!wsConn || wsConn.readyState !== 1) {
+                setStatus('Disconnected: audio toggle not sent', 'disconnected');
+                return;
+            }
+            // Toggle off what the glyph shows, so a second click before the
+            // broadcast lands flips back instead of repeating the same ask.
+            const want = (audioShown() === 'on') ? 'off' : 'on';
+            audioRequested = want;
+            if (want === 'off') audioMuteNow();
+            else pumpAudio();
+            applyAudioIcon();
+            wsConn.send('A' + want);
+        });
+        applyAudioIcon();
         function setStatus(text, cls) {
             statusDiv.textContent = text;
             statusDiv.className = 'status ' + cls;
@@ -95,7 +133,7 @@
                                       // re-syncs audioTurnCount)
 
         function audioGateOn() {
-            return (audioState === 'on') &&
+            return (audioShown() === 'on') &&
                    audioCtx !== null && audioCtx.state === 'running';
         }
 
@@ -374,6 +412,25 @@
                 if (!item.shown) displayParagraph(item.text);
             }
             audioNextStart = 0;
+        }
+
+        // A local mute (the icon): stop the voice at once.  audioState is not
+        // touched, so the pump's release path and the turn-displayed uplink
+        // keep their exact meaning: the pump sees the gate closed and drains
+        // what is queued as plain text, answering the owed uplink as it goes.
+        // audioFlush cannot be reused for this -- it drops audioDisplayTurn,
+        // which a server-driven flush gets away with because the server
+        // resolves lim's wait itself.
+        function audioMuteNow() {
+            if (audioCurrentTimer) { clearTimeout(audioCurrentTimer); audioCurrentTimer = null; }
+            killLiveSource();
+            audioPlaying = null;
+            if (audioCurrent) {
+                if (!audioCurrent.shown) displayParagraph(audioCurrent.text);
+                audioCurrent = null;
+            }
+            audioNextStart = 0;
+            pumpAudio();
         }
 
         function queueAudioPara(text) {
@@ -2782,6 +2839,9 @@
                             const replay = (data[i + 1] === ' ');
                             const p = (replay) ? i + 2 : i + 1;
                             audioState = (data.startsWith('on', p)) ? 'on' : 'off';
+                            // lim has spoken: the broadcast is authoritative,
+                            // so the icon's pending ask is cleared.
+                            audioRequested = null;
                             let sp = data.indexOf(' ', p);
                             let end = (sp >= 0) ? sp : p + ((audioState === 'on') ? 2 : 3);
                             if (sp >= 0) {
@@ -2867,9 +2927,13 @@
 
             ws.onclose = () => {
                 setStatus('Disconnected', 'disconnected');
-                // Server state is unknown while the socket is down; the
-                // reconnect replay restores the icon if audio is on.
-                audioIcon.style.display = 'none';
+                // Server state is unknown while the socket is down, and the
+                // flush below stops playback here: show the muted glyph
+                // rather than a live speaker that cannot sound.  A reload
+                // picks up the authoritative state from the connect replay.
+                audioState = 'off';
+                audioRequested = null;  // nothing can be in flight from here
+                applyAudioIcon();
                 // No auto-reconnect: the socket is gone and the pending
                 // queue can never report (the server's fail-open resolves
                 // the prompt), so stop the in-flight audio.

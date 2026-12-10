@@ -16,9 +16,17 @@ extern const char SEG_TURN_END;  // Generation complete signal for viewer
 extern const char SEG_AUDIO;     // Audio output toggle (payload "on"/"off")
 extern const char SEG_TURN_NOTIFY;  // Server: notify me when this turn is fully displayed
 
+// --- Browser Command Constants ---
+// Browser-originated requests (lim.cmds, server -> lim): one byte per
+// request, the state spelled out absolutely rather than as a flip, so a
+// repeat click or a second tab cannot disagree with the first.
+extern const char SEG_AUDIO_CMD_ON;   // the viewer asked for audio on
+extern const char SEG_AUDIO_CMD_OFF;  // the viewer asked for audio off
+
 // --- FIFO / Pipe Management ---
 extern int pipe_fd;
 extern int events_fd;  // server -> lim event FIFO (lim.events), read-only
+extern int cmds_fd;    // browser -> lim command FIFO (lim.cmds), read-only
 extern const char* FIFO_PATH;
 
 // --- Output Mode Control ---
@@ -34,6 +42,15 @@ void init_output_stream();
 // (Re)open the event FIFO read end (ENXIO while the server is down);
 // returns the fd, or -1.  wait_prompt_ready retries it per wait.
 int ensure_events_fd();
+// (Re)open the command FIFO read end, with the same ENXIO retry contract.
+// Leftover bytes are dropped at open, so a request left by a previous
+// session can never fire in this one.
+int ensure_cmds_fd();
+// Non-blocking drain of the command FIFO.  Returns "on"/"off" for the most
+// recent pending audio request (the last one wins), or "" when none is
+// pending.  Never blocks: a request that arrives while lim is busy simply
+// waits in the FIFO for the next drain.
+std::string poll_audio_request();
 
 // --- Pipe Writing ---
 void pipe_write(const char* data, size_t len);
