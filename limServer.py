@@ -338,7 +338,13 @@ def clean_for_speech(text: str) -> str:
 # the segments, and releases + synthesizes them, so everything here is
 # serialized by the loop (at most one Kokoro run in flight at a moment).
 _tts = None             # Kokoro instance (lazy-loaded on first /audio on)
-_tts_load_attempted = False
+_tts_load = None        # the load task, shared by every caller: a second one
+                        # awaits it rather than reading the in-flight state
+                        # as a failure
+_tts_error_shown = False  # the "Audio unavailable" notice, once per run
+_audio_epoch = 0        # the latest audio request.  An open still awaiting
+                        # the model load abandons itself when this moves, so
+                        # the newest request always wins (_new_audio_request)
 _audio_on = False       # /audio on received and the TTS model loaded
 _paused = False         # temporary mute (lim's interrupted turn): the
                         # unspoken hold is KEPT for a 'resume'
@@ -436,11 +442,20 @@ async def _ensure_tts(loop):
     """Lazily load Kokoro on the first /audio on (model load takes a couple
     of seconds; not paid at server startup, and the TTS dependency is not
     required at all when audio is never used).  Returns True when speaking
-    is possible."""
-    global _tts, _tts_load_attempted
-    if _tts_load_attempted:
-        return _tts is not None
-    _tts_load_attempted = True
+    is possible.  One load is shared by every caller: a click and the lim
+    relay that follows it (or two tabs turning audio on together) must not
+    have the second report the first's in-flight load as a failure."""
+    global _tts_load
+    if _tts_load is None:
+        _tts_load = asyncio.ensure_future(_load_tts(loop))
+    # Shielded: cancelling one waiter would otherwise cancel the shared
+    # load itself, leaving a cancelled future for every later caller.
+    return await asyncio.shield(_tts_load)
+
+
+async def _load_tts(loop):
+    """The one Kokoro load behind _ensure_tts."""
+    global _tts, _tts_load
 
     def _load():
         from kokoro_onnx import Kokoro
@@ -452,6 +467,11 @@ async def _ensure_tts(loop):
     except Exception as e:
         print(f"[TTS] Could not load the TTS model: {e}")
         _tts = None
+        # Drop the task instead of caching the failure: the dependency may
+        # be installed after this point (which is what the notice tells the
+        # user to do), so the next /audio on must be able to try again.
+        # _tts_error_shown still keeps the notice to one per run.
+        _tts_load = None
         return False
 
 
@@ -758,6 +778,18 @@ async def _release(queue):
         await _send_paragraph(para, loop)
 
 
+def _new_audio_request():
+    """Claim the audio-request slot and return its number.  Every audio
+    request is a new one -- a no-op included (an off that finds the gate
+    closed still supersedes an 'on' awaiting the model load, which must
+    not then open the gate behind it) -- so an open caller abandons itself
+    when the number moves (see _apply_audio_on), and the newest request
+    wins instead of whichever one happens to load last."""
+    global _audio_epoch
+    _audio_epoch += 1
+    return _audio_epoch
+
+
 def _apply_pause():
     """The temporary mute (lim's interrupted audio turn): close the
     gate and KEEP the unspoken hold (a later 'resume' -- a /continue --
@@ -768,6 +800,7 @@ def _apply_pause():
     re-spoken tail's last paragraph still answers the original
     turn-notify (lim's /continue re-wait).  Idempotent."""
     global _audio_on, _paused, _displayed_pending
+    _new_audio_request()
     if not _audio_on or _paused:
         return
     _paused = True
@@ -792,6 +825,7 @@ def _audio_flush():
     after a paragraph-boundary pre-apply) only re-drains the
     now-empty queue and hold."""
     global _audio_on, _paused, _displayed_pending, _cont_ends
+    _new_audio_request()
     _cont_ends = 0  # a new conversation cycle
     if _paused:
         _paused = False
@@ -818,6 +852,7 @@ def _audio_off():
     queued command item after a paragraph-boundary pre-apply) is a
     no-op."""
     global _audio_on, _paused, _displayed_pending, _cont_ends
+    _new_audio_request()
     _cont_ends = 0
     if not _audio_on and not _paused:
         return
@@ -836,8 +871,11 @@ async def _apply_audio_on():
     'on' and a viewer's icon click, so both take the same route: re-sync out of
     a pause, load the current session's voice, and broadcast the state that
     moves every viewer's icon.  Idempotent: a repeat while the gate is open
-    does nothing."""
-    global _audio_on, TTS_VOICE, _paused, _cont_ends
+    does nothing.  Returns False when a newer request landed while the model
+    was loading -- the caller then drops its relay to lim, so lim converges
+    on the newest request and not this superseded one."""
+    global _audio_on, TTS_VOICE, _paused, _cont_ends, _tts_error_shown
+    epoch = _new_audio_request()  # this request is the newest so far
     _cont_ends = 0  # an explicit toggle, not a continuation
     if _paused:
         # Explicit toggle: re-sync to the fresh turn -- the paused
@@ -854,10 +892,26 @@ async def _apply_audio_on():
         # different one, and the model may still be loaded from an
         # earlier session.
         TTS_VOICE = _tts_voice()
-        if await _ensure_tts(asyncio.get_running_loop()):
+        loaded = await _ensure_tts(asyncio.get_running_loop())
+        if _audio_epoch != epoch:
+            # Superseded while the model loaded (an off, a pause, or a
+            # newer on): the newer request owns the gate, and this one
+            # must not reach lim either.  The current state still goes
+            # out: a superseding off that found the gate closed
+            # broadcasts nothing, and this click's own optimistic glyph
+            # would otherwise stay until the next broadcast.
+            _broadcast_audio_state()
+            return False
+        if loaded:
             _audio_on = True
             _broadcast_audio_state()  # the icon appears
-        else:
+            return True
+        # Unavailable.  One notice per run: lim's relay of this same click
+        # comes back around through here, and a second identical box adds
+        # nothing.  The state still goes out, so a viewer showing the loud
+        # glyph for this click rolls back to the muted one.
+        if not _tts_error_shown:
+            _tts_error_shown = True
             _broadcast(SEG_HTML,
                        '<div style="margin:12px 0;padding:10px 15px;'
                        'background-color:#3a1e1e;border-left:4px solid #f48771;'
@@ -866,6 +920,9 @@ async def _apply_audio_on():
                        'dependency (kokoro-onnx) could not be loaded by '
                        'limServer. Check the server output for details.'
                        '</div>')
+        _broadcast_audio_state()
+        return True
+    return True
 
 
 async def _on_audio_toggle(payload, queue):
@@ -896,8 +953,19 @@ async def _on_audio_toggle(payload, queue):
         # turn has nothing to resume).
         if _audio_on and not _paused:
             return
+        # A state change like any other: a click landing during the load
+        # below (an off above all) claims the request and this resume must
+        # yield to it, or the gate reopens behind that click and the server
+        # speaks with lim's audio off.
+        epoch = _new_audio_request()
         TTS_VOICE = _tts_voice()
         if await _ensure_tts(loop):
+            if _audio_epoch != epoch:
+                # Superseded while the model loaded; the newer request
+                # owns the gate.  Nothing held is released here: the
+                # superseding request has already flushed it (an off) or
+                # leaves it for the drain (an on).
+                return
             _paused = False
             _audio_on = True
             # The following LLM text is this turn's continuation, not a
@@ -1018,13 +1086,13 @@ _cmds_fd = None
 def _write_audio_request(on):
     """One byte on lim.cmds: the viewer's audio request, relayed verbatim.
 
-    The server does NOT apply it.  lim owns the audio state and the /audio
-    semantics, so the request has to come back around through lim to do
-    exactly what /audio on|off does -- same state change, same log entry,
-    and the resulting SEG_AUDIO_STATE broadcast is what updates every
-    viewer's icon.  A write with no reader (lim gone) is EPIPE, swallowed:
-    the click is lost and the icon keeps showing the state lim last
-    reported, which is the truthful one."""
+    The server has already applied the change itself (the gate paces the
+    text, so the click cannot wait on a round trip); this only brings
+    lim's audio_on_ and its log into step, by the route /audio on|off
+    takes.  A write with no reader (lim gone) is EPIPE, swallowed: the
+    relay is lost and lim keeps its previous state until the next /audio
+    -- the icon still shows the server's state, which is the one the
+    browser is actually hearing."""
     if _cmds_fd is None:
         return
     try:
@@ -1304,11 +1372,11 @@ async def websocket_handler(request):
         # The browser sends two message types: "D<n>" (the n-th turn's
         # last paragraph has reached its page -- the turn-displayed
         # uplink, _on_browser_displayed) and "Aon"/"Aoff" (the speaker
-        # icon was clicked: relay the request to lim, which applies it the
-        # way /audio on|off does -- see _write_audio_request).  Exact
-        # matches only, so a malformed or future uplink is ignored.  The
-        # loop blocks until the connection closes, which drives the
-        # finally below.
+        # icon was clicked: applied here at once, and relayed to lim so
+        # its audio_on_ and log converge -- see _write_audio_request).
+        # Exact matches only, so a malformed or future uplink is
+        # ignored.  The loop blocks until the connection closes, which
+        # drives the finally below.
         async for msg in ws:
             if msg.type != web.WSMsgType.TEXT:
                 continue
@@ -1321,10 +1389,11 @@ async def websocket_handler(request):
                 # Apply here as well as relaying to lim: the gate is what
                 # paces the text (each paragraph is released only after its
                 # synthesis), so waiting for lim would leave the stream slow
-                # until the turn ended.  Awaited rather than tasked so a
-                # following click cannot overtake the model load.
-                await _apply_audio_on()
-                _write_audio_request(True)
+                # until the turn ended.  A click superseded while the model
+                # loads is dropped rather than relayed, so lim converges on
+                # the newest request -- from any tab, or from the terminal.
+                if await _apply_audio_on():
+                    _write_audio_request(True)
             elif msg.data == 'Aoff':
                 _audio_off()
                 _write_audio_request(False)

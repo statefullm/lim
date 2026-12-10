@@ -134,7 +134,8 @@ void init_output_stream() {
   ensure_events_fd();
 
   // The command FIFO (lim.cmds): the viewer's audio requests.  Same
-  // bootstrap and lazy-retry contract as lim.events.
+  // bootstrap; opened O_RDWR (see ensure_cmds_fd), so its reads never
+  // depend on the server's lifecycle.
   g_cmds_path = LIM_CONFIG_DIR + "/lim.cmds";
   mkfifo(g_cmds_path.c_str(), 0660);
   ensure_cmds_fd();
@@ -162,12 +163,18 @@ int ensure_events_fd() {
   return events_fd;
 }
 
-// (Re)open the command FIFO read end (see the declaration).  The stale
-// drain is what keeps a request left by a previous session -- or one the
-// viewer sent while no lim was reading -- from firing in this one.
+// (Re)open the command FIFO (see the declaration).  The stale drain is what
+// keeps a request left by a previous session -- or one the viewer sent while
+// no lim was reading -- from firing in this one.
+// O_RDWR, as for lim.fifo: lim never writes here, but holding a write end
+// keeps the fd off EOF.  A FIFO read end whose writer has gone away is
+// reported readable by poll (the read returns EOF), so an O_RDONLY fd
+// outliving the server's exit would spin the prompt's pselect on it; with
+// the write end held, a read reports only a request byte or EAGAIN whether
+// or not the server is up.
 int ensure_cmds_fd() {
   if (cmds_fd >= 0) return cmds_fd;
-  cmds_fd = open(g_cmds_path.c_str(), O_RDONLY | O_NONBLOCK);
+  cmds_fd = open(g_cmds_path.c_str(), O_RDWR | O_NONBLOCK);
   if (cmds_fd >= 0) {
     fchmod(cmds_fd, 0660);
     char stale;

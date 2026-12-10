@@ -26,7 +26,7 @@ extern const char SEG_AUDIO_CMD_OFF;  // the viewer asked for audio off
 // --- FIFO / Pipe Management ---
 extern int pipe_fd;
 extern int events_fd;  // server -> lim event FIFO (lim.events), read-only
-extern int cmds_fd;    // browser -> lim command FIFO (lim.cmds), read-only
+extern int cmds_fd;    // browser -> lim command FIFO (lim.cmds), O_RDWR
 extern const char* FIFO_PATH;
 
 // --- Output Mode Control ---
@@ -42,7 +42,8 @@ void init_output_stream();
 // (Re)open the event FIFO read end (ENXIO while the server is down);
 // returns the fd, or -1.  wait_prompt_ready retries it per wait.
 int ensure_events_fd();
-// (Re)open the command FIFO read end, with the same ENXIO retry contract.
+// (Re)open the command FIFO, held O_RDWR so a read reports only a request
+// byte or EAGAIN whatever the server's lifecycle (see the definition).
 // Leftover bytes are dropped at open, so a request left by a previous
 // session can never fire in this one.
 int ensure_cmds_fd();

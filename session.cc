@@ -1334,13 +1334,13 @@ string ChatSession::get_user_input() {
       FD_SET(0, &fds);  // stdin
       // The browser's audio requests (lim.cmds): a click at the prompt has
       // to take effect at once, not on the next keystroke.
-      const int cmds_fd = ensure_cmds_fd();
+      const int cmd_fd = ensure_cmds_fd();
       // pselect takes the highest fd plus one, not a count, so this is
-      // cmds_fd + 1 and not 2 (a bare 2 would leave the FIFO unwatched).
+      // cmd_fd + 1 and not 2 (a bare 2 would leave the FIFO unwatched).
       int nfds = 1;
-      if (cmds_fd >= 0) {
-        FD_SET(cmds_fd, &fds);
-        nfds = cmds_fd + 1;
+      if (cmd_fd >= 0) {
+        FD_SET(cmd_fd, &fds);
+        nfds = cmd_fd + 1;
       }
 
       // Use pselect with an empty signal mask so that SIGCONT (from fg)
@@ -1355,7 +1355,7 @@ string ChatSession::get_user_input() {
         break;
       }
 
-      if (cmds_fd >= 0 && FD_ISSET(cmds_fd, &fds)) {
+      if (cmd_fd >= 0 && FD_ISSET(cmd_fd, &fds)) {
         poll_browser_audio();
       }
 
@@ -1614,10 +1614,13 @@ bool ChatSession::apply_audio(bool on, bool announce) {
   audio_on_ = on;
   stream_audio(on ? "on" : "off");
   audio_suppressed_ = false;  // the explicit toggle re-synced the server
-  // No console message when !announce: a browser click is not a typed
-  // /audio command, and its line would interleave with generation output
-  // (the log entry stays for the record, as with the interrupt mute).
-  log_entry("SYSTEM", string("Audio output ") + (on ? "on" : "off"));
+  // The log names the source: a browser click is not a typed /audio, and
+  // the session log should not blur the two.  The console line is for the
+  // typed command only -- a click's would interleave with generation
+  // output (the log entry stays for the record, as with the interrupt
+  // mute).
+  log_entry("SYSTEM", string("Audio output ") + (on ? "on" : "off") +
+                      (announce ? string() : " (browser click)"));
   if (announce) {
     diag("Audio output " + string(on ? "enabled" : "disabled"), "\033[1;32m");
   }
