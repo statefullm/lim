@@ -3234,10 +3234,12 @@ RestoreStatus ChatSession::perform_restore(const string& rpath_in) {
     }
 
     // The cache write above was the last use of the local token copy:
-    // move the buffer into the tracker instead of duplicating it.
+    // move the buffer into the tracker instead of duplicating it.  The
+    // count is read before the move empties the source.
+    size_t restored_count = restored_tokens.size();
     state_.all_context_tokens = std::move(restored_tokens);
 
-    diag_session_restored(saved_session, restored_tokens.size(), (int)cparams_.n_ctx);
+    diag_session_restored(saved_session, restored_count, (int)cparams_.n_ctx);
     log_entry("SYSTEM", "Restored session from " + rpath);
   }
 
