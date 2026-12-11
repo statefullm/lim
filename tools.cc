@@ -17,12 +17,6 @@ extern bool is_debug;
 
 
 const string PATH_NEWLINE_ERROR = "System Error: Invalid tool format. The path parameter contains newlines or a parameter tag, likely because a " + string(PARAM_END) + " closing tag is missing.";
-// Policy note attached when a spurious edge newline was losslessly trimmed
-// (EdgeHandling::Trimmed): the trimming applies ONLY to path-style values,
-// never to actual content (old/new/content/text), where a newline is a real
-// character.  Stated in the note so the model does not generalize the
-// trimming to content it emits.
-static const string EDGE_TRIM_NOTE = "I remove spurious newlines ONLY in paths, never in actual content.";
 const string PATHS_NEWLINE_ERROR = "System Error: Invalid tool format. The paths parameter contains newlines or a parameter tag, likely because a " + string(PARAM_END) + " closing tag is missing. List multiple paths comma-separated on a single line.";
 bool param_has_newline(const string& s) {
   return s.find('\n') != string::npos || s.find('\r') != string::npos;
@@ -37,29 +31,6 @@ static bool path_value_malformed(const string& s) {
   return param_has_newline(s) || s.find(PARAM_START) != string::npos;
 }
 
-// Spurious edge newlines are the common 0-match / mismatch cause (Rule 2:
-// the value must abut its tags). State the defect plainly, give the fix as
-// the primary imperative, and show the edge anchored to the parameter tag
-// (the closing tag denoted PARAM_END, which the system prompt defines) so
-// the model can verify it against its own output. Returns the warning
-// block, or an empty string if neither edge has a newline.
-// handling selects the corrective sentence to match how the value was
-// actually treated:
-//   Retry   -- value used as-is and the call FAILED (content params:
-//              old/new/text): imperative to fix the call and re-issue.
-//   Trimmed -- spurious edge newline removed before use, call succeeded
-//              (path/paths): EDGE_TRIM_NOTE + "Keep ...".
-//   Passed  -- value used as-is, newline included, call succeeded
-//              (command/query: the shell / search engine tolerates it):
-//              warns to teach the model, without claiming any removal.
-// allowed_trailing: number of trailing newlines the value may end with
-// without a warning (default 0: any one warns).  write_file content
-// passes 1: for full-file content a single trailing newline is the POSIX
-// end-of-file terminator, not an artifact; two or more still means a
-// stray newline before the closing tag (or a blank line at EOF).
-enum class EdgeHandling { Retry, Trimmed, Passed };
-// Leading / trailing newline counts, shared by the edge-newline note and by
-// the edit_file caller, which compares old's and new's edge counts.
 static size_t count_leading_newlines(const string& s) {
   size_t n = 0;
   while (n < s.size() && s[n] == '\n') ++n;
@@ -70,59 +41,44 @@ static size_t count_trailing_newlines(const string& s) {
   while (n < s.size() && s[s.size() - 1 - n] == '\n') ++n;
   return n;
 }
-static string edge_newline_warning(const string& value, const char* param_name, EdgeHandling handling = EdgeHandling::Retry, size_t allowed_trailing = 0, size_t allowed_leading = 0) {
-  auto remedy = [&](const string& core, bool plural = false) {
-    switch (handling) {
-      case EdgeHandling::Retry:   return "Put " + core + " and retry.\n";
-      case EdgeHandling::Trimmed: return EDGE_TRIM_NOTE + " Keep " + core + ".\n";
-      case EdgeHandling::Passed:  return "It was used as-is, newline" + string(plural ? "s" : "") + " included. Keep " + core + ".\n";
-    }
-    return string();
-  };
+// A failed edit_file / search_file whose OLD / TEXT carried an edge newline
+// is that failure's cause: the newline is part of the value, so the bytes
+// matched or searched were wrong.  State the defect plainly, give the fix as
+// the primary imperative, and show the edge anchored to the parameter tag
+// (the closing tag denoted PARAM_END, which the system prompt defines) so
+// the model can verify it against its own output.  Returns the warning
+// block, or an empty string if neither edge has a newline.
+static string edge_newline_warning(const string& value, const char* param_name) {
   string warning;
-  bool past = handling != EdgeHandling::Retry;
   size_t leading_nl = count_leading_newlines(value);
   size_t trailing_nl = count_trailing_newlines(value);
-  // One note template for both edges; each block supplies only its own
-  // truncation and the call snippet that shows the offending edge bytes.
-  auto edge_note = [&](const char* pos_past, const char* pos_pres, const char* edge, size_t n, const string& tag, const string& core, const string& snippet) {
+  // One template for both edges; each block supplies only its own position
+  // word, truncation, and the call snippet showing the offending edge bytes.
+  auto edge_note = [&](const char* pos, const char* edge, size_t n, const string& tag, const string& core, const string& snippet) {
     bool plural = n > 1;
-    string verb = past ? (plural ? "were" : "was") : (plural ? "are" : "is");
     if (!warning.empty()) warning += "\n";
-    warning += "Your " + string(param_name) + " value " + (past ? pos_past : pos_pres) + " with "
+    warning += "Your " + string(param_name) + " value " + string(pos) + " with "
                + (plural ? to_string(n) + " " + edge + " newlines" : string("a ") + edge + " newline")
-               + ": " + tag + " " + (past ? "was" : "is") + " on a separate line, so the newline" + (plural ? "s " : " ") + verb + " part of the value.\n";
-    warning += remedy(core, plural);
-    warning += string("Your call ") + (past ? pos_past : pos_pres) + " with: \"" + snippet + "\"";
+               + ": " + tag + " is on a separate line, so the newline" + (plural ? "s are" : " is") + " part of the value.\n";
+    warning += "Put " + core + " and retry.\n";
+    warning += "Your call " + string(pos) + " with: \"" + snippet + "\"";
   };
-  if (value.size() > 1 && leading_nl > allowed_leading) {
+  if (value.size() > 1 && leading_nl > 0) {
     string head = value.substr(leading_nl);
     if (head.size() > 10) head = head.substr(0, 10) + "...";
     string open_tag = string(PARAM_START) + param_name + TAG_CLOSE;
-    edge_note("began", "begins", "leading", leading_nl, open_tag,
+    edge_note("begins", "leading", leading_nl, open_tag,
               "the value on the same line as " + open_tag,
               open_tag + string(leading_nl, '\n') + head);
   }
-  if (value.size() > 1 && trailing_nl > allowed_trailing) {
+  if (value.size() > 1 && trailing_nl > 0) {
     string tail = value.substr(0, value.size() - 1);
     if (tail.size() > 10) tail = "..." + tail.substr(tail.size() - 10);
-    edge_note("ended", "ends", "trailing", trailing_nl, PARAM_END,
+    edge_note("ends", "trailing", trailing_nl, PARAM_END,
               string(PARAM_END) + " immediately after the last character of the value",
               tail + "\n" + PARAM_END);
   }
   return warning;
-}
-
-// Note-on-success for a param whose edge newline was trimmed (path/paths)
-// or passed through as-is (command/query): the call already ran, so this is
-// informational, not a retry imperative. Prepend it to 'result' (LLM-facing
-// only, not the browser display, matching the text/old warnings). No-op if
-// the emitted value had no edge newline.  'value' is the parameter value
-// the branch already extracted (quote-stripped, untrimmed): passing it in
-// keeps the note from re-parsing the call for every parameter.
-static void prepend_edge_newline_note(string& result, const string& value, const char* param_name, EdgeHandling handling, size_t allowed_trailing = 0, size_t allowed_leading = 0) {
-  string note = edge_newline_warning(value, param_name, handling, allowed_trailing, allowed_leading);
-  if (!note.empty()) result = note + "\n\n" + result;
 }
 
 // Tool metadata: required parameters per tool.
@@ -330,7 +286,6 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
       FileSystemTools fs;
       NetworkTools net;
       result = "Files content:\n";
-      prepend_edge_newline_note(result, strip_quotes(paths_raw), "paths", EdgeHandling::Trimmed);
 
       vector<string> local_paths_to_read;
 
@@ -445,7 +400,7 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
         // exists stops reading at it and suspects the tool or the file.
         result = edge_newline_warning(text, "text");
         if (result.empty()) {
-          result = "Re-verify TEXT matches the file byte-for-byte (no stray whitespace at either end).";
+          result = "Re-verify TEXT matches the file byte-for-byte.";
         } else {
           // The edge newline explains the 0 matches: frame it as an
           // operator correction (plain user turn, high_attention) so the
@@ -459,7 +414,6 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
       }
 
       display_result = r_display;
-      prepend_edge_newline_note(result, path_raw, "path", EdgeHandling::Trimmed);
     } else {
       result = "Error: path is required for search_file";
     }
@@ -490,10 +444,6 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
           display_result += " (created directories)";
         }
       }
-      prepend_edge_newline_note(result, path_raw, "path", EdgeHandling::Trimmed);
-      // allowed_trailing=1: a single trailing newline is the file's POSIX
-      // EOF terminator, not an artifact; two or more still warns.
-      prepend_edge_newline_note(result, content, "content", EdgeHandling::Passed, 1);
     } else {
       result = "Error: No path provided to write_file";
     }
@@ -542,38 +492,12 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
         }
         result = error_line;
       }
-      prepend_edge_newline_note(result, path_raw, "path", EdgeHandling::Trimmed);
-      // On an edge where old carries the same newline count as new, the note
-      // is suppressed: equal old/new edge counts are the symmetric signature
-      // of the model not gluing the tag to the content (harmless once the edit
-      // matched), not a real defect.  Unequal counts mean new adds or drops a
-      // line break relative to old, which still warrants the note.
-      size_t old_lead = count_leading_newlines(old_str);
-      size_t new_lead = count_leading_newlines(new_str);
-      size_t old_trail = count_trailing_newlines(old_str);
-      size_t new_trail = count_trailing_newlines(new_str);
-      prepend_edge_newline_note(result, new_str, "new", EdgeHandling::Passed,
-                                new_trail == old_trail ? new_trail : 0,
-                                new_lead == old_lead ? new_lead : 0);
-      if (r_error.empty()) {
-        // The reverse asymmetry the `new` note cannot see: old carries more
-        // edge newlines than new, so the replacement consumed line breaks
-        // (lines merge).
-        auto drop_note = [&result](const char* verb, const char* edge, size_t old_n, size_t new_n) {
-          if (old_n > new_n)
-            result += string("\n\nNote: old ") + verb + " with " + to_string(old_n) + " " + edge + " newline" + (old_n == 1 ? "" : "s") + ", new with fewer: the replacement consumed the difference.";
-        };
-        drop_note("began", "leading", old_lead, new_lead);
-        drop_note("ended", "trailing", old_trail, new_trail);
-      }
     } else {
       result = "Error: No path provided to edit_file";
     }
   } else if (tool_name == "exec_shell") {
-    // The command is passed to the shell as-is, edge newline included: the
-    // shell tolerates it, so altering the value would tamper with what the
-    // model emitted.  A spurious edge newline gets a warning note (Passed)
-    // to teach the model to keep the value on one line, not a failure.
+    // The command is passed to the shell as-is: altering it would tamper
+    // with what the model emitted.
     string command = extract_string_arg_bounded(tool_call, "command");
     // Label every call, matching the other tools.
     if (!command.empty()) log_tool_diagnostic("exec_shell(\"" + command + "\")");
@@ -606,31 +530,18 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
           }
         }
         );
-      // Warn (informational note) if a spurious edge newline was passed
-      // through as-is; the command still ran. LLM-facing only, like
-      // path/paths.
-      prepend_edge_newline_note(result, command, "command", EdgeHandling::Passed);
       // Don't show a separate summary box -- output is already streamed inside the green box above.
       display_result = "";
     } else {
       result = "Error: No command provided to exec_shell";
     }
   } else if (tool_name == "web_search") {
-    // The query is URL-encoded before it goes on the wire and search
-    // engines ignore edge whitespace, so an edge newline is harmless: pass
-    // it through as-is rather than alter the value.  A spurious edge
-    // newline gets a warning note (Passed) to teach the model to keep the
-    // value on one line, not a failure.
     string query = extract_string_arg_bounded(tool_call, "query");
     // Label every call, matching the other tools.
     if (!query.empty()) log_tool_diagnostic("web_search(\"" + query + "\")");
     if (!query.empty()) {
       NetworkTools net;
       result = net.web_search(query);
-      // Warn (informational note) if a spurious edge newline was passed
-      // through as-is; the search still ran. LLM-facing only, like
-      // path/paths.
-      prepend_edge_newline_note(result, query, "query", EdgeHandling::Passed);
       display_result = "Web search: \"" + query + "\"";
       // Count results
       int n_results = 0;
