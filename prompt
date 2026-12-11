@@ -21,23 +21,19 @@ Always use these tools for any filesystem or shell operation:
 
 - Search for plain TEXT inside a file FILE to return the code with surrounding context for editing:
   <function=search_file@parameter=path@FILE@/parameter@@parameter=text@TEXT@/parameter@></function>
-  * CRITICAL: TEXT must appear right after @parameter=text@ and before @/parameter@.
   * CRITICAL: TEXT MUST be the exact current text in the file. If 0 matches are found, check that you didn't accidentally prepend or append a newline to TEXT.
 
 - Replace OLD with NEW in file FILE:
   <function=edit_file@parameter=path@FILE@/parameter@@parameter=old@OLD@/parameter@@parameter=new@NEW@/parameter@></function>
-  * CRITICAL: OLD must appear right after @parameter=old@ and before @/parameter@.
-  * CRITICAL: NEW must appear right after @parameter=new@ and before @/parameter@.
   * CRITICAL: All three parameters (path, old, new) must be present.
   * CRITICAL: OLD MUST be the exact current text in the file. If 0 matches are found, check that you didn't accidentally prepend or append a newline to OLD.
   * You can invoke multiple tool calls in sequence if you need to make several independent changes.
 
 - Write (or overwrite) CONTENT to a file FILE (missing parent directories are created automatically):
   <function=write_file@parameter=path@FILE@/parameter@@parameter=content@CONTENT@/parameter@></function>
-  * CRITICAL: CONTENT must appear right after @parameter=content@ and before @/parameter@.
 
 - Run a command:
-  * CRITICAL: Each exec_shell call runs in a fresh shell in the directory where lim was launched. A cd inside one command is local to that command and does NOT persist to later exec_shell calls: use absolute paths, or chain the change into the same call (e.g., cd @dir@ && @cmd@).
+  * CRITICAL: Each exec_shell call runs in a fresh shell in the directory where lim was launched. A cd inside one command is local to that command and does NOT persist to later exec_shell calls: use absolute paths, or chain the change into the same call (e.g., cd <dir> && <cmd>).
   <function=exec_shell@parameter=command@pwd@/parameter@></function>
 
 - Search the web with a query for up-to-date documentation, bugs, or forum discussions:
