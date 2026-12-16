@@ -304,12 +304,7 @@ export PATH="$HOME/bin:$PATH"
 
 The system prompt lives at `~/.config/lim/prompt`. A default `prompt` file ships with this repository and is installed to that location by `make install`. This file is read at startup and baked into the KV-cache (and re-read from disk on `/clear` and `/reincarnate`). It defines the LLM's behavior: available tools, editing workflow, formatting rules, etc. You can customize it for different use cases (coding assistant, writer, researcher, etc.). To use a prompt file from a different location, set `LIM_PROMPT` to its path; when set it overrides the default `$LIM_CONFIG_DIR/prompt`. An optional directory-specific file `localprompt` (with a fallback to `$LIM_CONFIG_DIR/localprompt`) will be prepended to the system prompt.
 
-**Reasoning effort:** For models that support reasoning-effort steering, add a reasoning-effort instruction to `localprompt`, matching how Qwen's own template places it. Suggested Qwen 3.8 instructions:
-
-- `Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.`
-- `Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.`
-
-Omitting any such instruction leaves the model at its baseline behavior.
+**Reasoning effort:** Qwen 4 steers effort with a single sentence in `localprompt`, matching how its own template phrases it: `Reasoning effort is set to <level>.`, where the level is one of `xhigh`, `high`, `low`, or `off`. See [REASONING.md](REASONING.md) for the `mode <level>` command, the per-mode sampling env, and a login hook that keeps the two consistent. Omitting the sentence leaves the model at its baseline behavior.
 For a full setup -- mode files, per-mode sampling env, and a login hook
 that keeps the two consistent -- see [REASONING.md](REASONING.md).
 
@@ -402,6 +397,7 @@ Set via `LIM_OUTPUT`:
 | `LIM_REPETITION_PENALTY` | `1.0` | Repetition penalty multiplier (1.0 = no penalty) |
 | `LIM_SEED` | *(auto)* | Random seed for reproducibility (default: random) |
 | `LIM_TEMPERATURE` | `0.7` | Sampling temperature (set to `0` for deterministic/greedy decoding). At `0` LIM also omits the wall-clock timestamp from the system prompt (the only session-varying prompt content), making runs byte-reproducible; the model does not know the current date/time in this mode -- pass it explicitly in the prompt if needed. |
+| `LIM_EFFORT` | *(unset)* | Reasoning-effort level (`xhigh`, `high`, `low`, `off`), exported by the mode's `.env` (see [REASONING.md](REASONING.md)). Read once at startup. Only `off` changes behavior: the assistant prefill then opens and closes the think block, mirroring the native template's generation prompt, so the model starts generation after a closed block. |
 | `LIM_THINK_EXPAND` | `1` | Set to `0` to render think blocks collapsed from the start (still expandable) in the browser viewer, instead of expanded while streaming. Display only -- the model still generates thinking, and console output is unchanged. A tab that is already open keeps the value it loaded with: after relaunching LIM with a different value, reload the tab (see **Browser Output**). |
 | `LIM_ESCAPE_CONTRACT` | `0` | Set to `1` to include the reserved-token escape contract in the system prompt (the mechanism itself is always active; this only controls whether the LLM sees the explicit rules). Skipped when the base prompt file is empty. |
 | `LIM_INLINE_LATEX` | `1` | Set to `0` to disable inline KaTeX rendering in the browser viewer. In default mode, inline `$...$` candidates are validated before rendering: a math delimiter never abuts whitespace, backticks never appear in math, and the candidate must parse as KaTeX. Code spans / fenced blocks are never treated as math. Block-level `$$...$$` math always renders. |
@@ -540,7 +536,7 @@ Session #5 restored: 75432 tokens loaded (28%)
 
 **Partial restore via checkpoints:** Save files record a checkpoint at the end of each conversation turn -- plus one at the 90% context point for turns that crossed it (see **Automatic 90% Context Checkpoint**) -- with your prompt text and the token position. Whenever a restore can't use the fast cache (or with `--checkpoints`), LIM offers checkpoint selection at a `Restore>` prompt before decoding: navigate with the arrow keys (most recent first), Enter to confirm (no match restores all tokens by default), or Ctrl+C / Ctrl+D / `/quit` to cancel and continue fresh. Restoring to a checkpoint replays tokens only up to the end of that turn, as if you had just received that response. Checkpoints accumulate across restore/save cycles.
 
-**Checkpoint restore:** Add `--checkpoints` to skip the fast-format cache, triggering the checkpoint selection prompt even when a fast cache exists. This also rebuilds recurrent-state checkpoints at each prompt boundary during decode, enabling instant `/undo` for all historical turns on hybrid models (Qwen3.5/3.6). The flag works on the command line (after the save file) and with the in-session `/load` command, so there is no need to exit and restart the model:
+**Checkpoint restore:** Add `--checkpoints` to skip the fast-format cache, triggering the checkpoint selection prompt even when a fast cache exists. This also rebuilds recurrent-state checkpoints at each prompt boundary during decode, enabling instant `/undo` for all historical turns on hybrid models. The flag works on the command line (after the save file) and with the in-session `/load` command, so there is no need to exit and restart the model:
 
 ```bash
 coder cats --checkpoints

@@ -45,6 +45,13 @@ bool is_debug = false;
 // timestamp (the only session-varying prompt piece) so greedy runs are
 // byte-reproducible for token-identity testing.
 bool g_deterministic_mode = false;
+// LIM_EFFORT=off: suppress reasoning.  The assistant prefill then opens and
+// closes the think block, mirroring the native template's generation prompt,
+// so the model starts generation after a closed block rather than opening one
+// of its own.  Set in main() from env parsing; read by the turn builders in
+// model.cc.  The other effort levels are prompt-side only and change nothing
+// here.
+bool g_thinking_suppressed = false;
 ofstream chat_log;
 ofstream token_log;
 ofstream tps_log;
@@ -318,6 +325,12 @@ int main(int argc, char ** argv) {
     // is written to the viewer config block below.
     if ((env = getenv("LIM_THINK_EXPAND")) != nullptr && atoi(env) == 0) {
       think_expand = 0;
+    }
+
+    // LIM_EFFORT: the reasoning-effort level, exported by the mode's .env
+    // (see REASONING.md).  Only `off` changes host behaviour.
+    if ((env = getenv("LIM_EFFORT")) != nullptr) {
+      g_thinking_suppressed = (strcmp(env, "off") == 0);
     }
   }
 

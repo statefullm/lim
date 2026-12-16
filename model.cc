@@ -28,6 +28,10 @@ ModelTokens g_model_tokens;
 // byte-reproducible.
 extern bool g_deterministic_mode;
 
+// LIM_EFFORT=off flag (defined in main.cc): suppresses reasoning by closing
+// the think block in the assistant prefill.
+extern bool g_thinking_suppressed;
+
 // --- llama.cpp internal symbols, exported from libllama.so ---
 // These are not in the public llama.h header but are compiled into the shared library.
 // We declare them to avoid duplicating llama.cpp's own detection/template logic.
@@ -544,6 +548,23 @@ vector<llama_token> build_user_assistant_turn(llama_context *ctx, const string &
   return build_user_turn_safe(ctx, escaped, false);
 }
 
+// The tail that closes a user/tool turn and opens the assistant's reply: the
+// explicit turn end (when the template has one) plus the assistant role
+// header.  With reasoning suppressed (LIM_EFFORT=off) it also opens and closes
+// the think block, mirroring the native template's generation prompt, so the
+// model starts generation after a closed block instead of opening one of its
+// own.  Every builder below must share this, or the token stream and the
+// canonical text that benchmark modes 1/2 track would disagree.
+static string turn_tail_text() {
+  string tail;
+  if (g_model_tokens.has_explicit_turn_end())
+    tail += g_model_tokens.turn_end.text;
+  tail += g_model_tokens.assistant_turn_start.text;
+  if (g_thinking_suppressed)
+    tail += g_model_tokens.think_start + g_model_tokens.think_end;
+  return tail;
+}
+
 string build_user_assistant_turn_text(const string &user_content) {
   // Text form of build_user_assistant_turn: escape the content identically so
   // benchmark modes 1/2 (which re-tokenize this text with parse_special=true)
@@ -552,17 +573,13 @@ string build_user_assistant_turn_text(const string &user_content) {
   escape_parameter_tags(escaped);
   escape_turn_tags(escaped);
   string msg = g_model_tokens.user_turn_start.text + escaped;
-  if (g_model_tokens.has_explicit_turn_end())
-    msg += g_model_tokens.turn_end.text;
-  msg += g_model_tokens.assistant_turn_start.text;
+  msg += turn_tail_text();
   return msg;
 }
 
 string build_tool_result_turn_text(const string &tool_output) {
   string msg = g_model_tokens.user_turn_start.text + "[Tool Result]\n" + tool_output;
-  if (g_model_tokens.has_explicit_turn_end())
-    msg += g_model_tokens.turn_end.text;
-  msg += g_model_tokens.assistant_turn_start.text;
+  msg += turn_tail_text();
   return msg;
 }
 
@@ -585,10 +602,7 @@ vector<llama_token> build_user_turn_safe(llama_context *ctx, const string &conte
     tokens.insert(tokens.end(), c.begin(), c.end());
   }
 
-  string suffix;
-  if (g_model_tokens.has_explicit_turn_end())
-    suffix += g_model_tokens.turn_end.text;
-  suffix += g_model_tokens.assistant_turn_start.text;
+  string suffix = turn_tail_text();
   auto s = common_tokenize(ctx, suffix, false, true);
   tokens.insert(tokens.end(), s.begin(), s.end());
 
