@@ -2778,9 +2778,23 @@ RestoreStatus ChatSession::perform_restore(const string& rpath_in) {
   // Read the whole save file in a single open (header fields, tokens,
   // checkpoints) and take the data by move: the file is small, and
   // nothing else needs it afterwards.
+  // The "does not fit" message is reported from two places: the reader, which
+  // rejects a header naming more tokens than the context can hold before
+  // reading the payload, and the post-read check below.
+  auto diag_too_big = [&](size_t n_tokens) {
+    diag("Restore failed: session has " + to_string(n_tokens) +
+         " tokens, which does not fit in the context size (" + to_string(cparams_.n_ctx) +
+         "). Increase LIM_CTX or restore an older checkpoint.", "\033[31m");
+  };
+
+  SaveReadFailure rfail;
   SaveFile sf;
-  if (!read_save_file(rpath, sf)) {
-    diag("Restore failed: invalid save file format: " + rpath, "\033[31m");
+  if (!read_save_file(rpath, sf, &rfail)) {
+    if (rfail.reason == SaveReadFailure::Oversized) {
+      diag_too_big(rfail.tokens);
+    } else {
+      diag("Restore failed: invalid save file format: " + rpath, "\033[31m");
+    }
     return RestoreStatus::Failed;
   }
   vector<llama_token> restored_tokens = std::move(sf.tokens);
@@ -2793,9 +2807,7 @@ RestoreStatus ChatSession::perform_restore(const string& rpath_in) {
   // would claim a restore that never completed, and a truncated fast
   // cache entry would be written for it.
   if ((int)restored_tokens.size() >= (int)cparams_.n_ctx) {
-    diag("Restore failed: session has " + to_string(restored_tokens.size()) +
-         " tokens, which does not fit in the context size (" + to_string(cparams_.n_ctx) +
-         "). Increase LIM_CTX or restore an older checkpoint.", "\033[31m");
+    diag_too_big(restored_tokens.size());
     return RestoreStatus::Failed;
   }
 

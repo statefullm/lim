@@ -252,7 +252,8 @@ bool write_token_save_v3(const string& save_path, const vector<llama_token>& tok
   return ok;
 }
 
-bool read_save_file(const string& save_path, SaveFile& sf) {
+bool read_save_file(const string& save_path, SaveFile& sf, SaveReadFailure* failure) {
+  if (failure) *failure = SaveReadFailure();  // default: Format
   FILE* fp = fopen(save_path.c_str(), "rb");
   if (!fp) return false;
 
@@ -269,10 +270,16 @@ bool read_save_file(const string& save_path, SaveFile& sf) {
     parsed = false;  // Malformed numeric field -- treat as invalid format.
   }
   if (!parsed) { fclose(fp); return false; }
-  // A save naming more tokens (or checkpoints) than the context can hold is
-  // corrupt/crafted: reject it before the resize/reserve below (which would
-  // otherwise throw bad_alloc on a crafted count).
-  if (num_tokens > max_save_tokens() || num_checkpoints > max_save_tokens()) { fclose(fp); return false; }
+  // A save naming more tokens than the context can hold is not a corrupt file
+  // but an oversized session, which the caller reports as such; reject it here
+  // all the same, before the resize/reserve below (which would otherwise throw
+  // bad_alloc on a crafted count).
+  if (num_tokens > max_save_tokens()) {
+    if (failure) { failure->reason = SaveReadFailure::Oversized; failure->tokens = num_tokens; }
+    fclose(fp);
+    return false;
+  }
+  if (num_checkpoints > max_save_tokens()) { fclose(fp); return false; }
 
   // git_sha is the first header field (parse_v3_header only validates the
   // magic); absent or empty for saves written without it.

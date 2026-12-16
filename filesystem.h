@@ -41,7 +41,18 @@ struct SaveFile {
   std::string cwd;
   std::string git_sha;
 };
-bool read_save_file(const std::string& save_path, SaveFile& sf);
+// Why read_save_file() returned false.  Oversized means the header named more
+// tokens than the context can hold: the save is valid, it just cannot be
+// restored here, so the caller reports it as such rather than as a corrupt
+// file (tokens is the count the header named).
+struct SaveReadFailure {
+  enum Reason { Format, Oversized } reason = Format;
+  std::size_t tokens = 0;
+};
+
+// failure: optional, filled in when the read is rejected (defaults to Format).
+bool read_save_file(const std::string& save_path, SaveFile& sf,
+                    SaveReadFailure* failure = nullptr);
 
 // V1 cache: after a slow restore, auto-save the rebuilt KV cache for instant
 // future restores.  Cache lives in $LIM_CACHE_DIR/<name>-<hash> (a relative
