@@ -8,6 +8,7 @@
 #include <map>
 #include <cstring>
 #include <signal.h>
+#include <vector>
 
 using namespace std;
 using namespace Tokens;
@@ -186,6 +187,33 @@ static bool path_params_malformed(const string& tool_name, const string& tool_ca
   return false;
 }
 
+// Reduce a tool call to its content -- the tool name and the parameter tags --
+// by removing the function tag's structure: FUNC_START at the front, FUNC_END
+// at the back, and the FUNC_CLOSE between them.  The markers bound the call,
+// they are not content, and a parameter whose closing tag was forgotten would
+// otherwise run its value past the close.  The FUNC_CLOSE is structure while
+// that last parameter closed; with the close forgotten the tail '>' is the
+// value's last byte or the model's own close, indistinguishably, and it goes
+// with the function.  Whitespace may sit after the close or between the
+// pieces, so each is matched at the last non-whitespace byte rather than at
+// the end of the string.  Call once the tool name has been read.  The front
+// erase applies only when the string begins with FUNC_START: execute_tool_call
+// gets a call sliced at that index, validate_tool_call the whole call, which
+// keeps its front and still gets the back stripped.
+static void strip_call_structure(string& tool_call) {
+  const size_t fs_len = strlen(FUNC_START);
+  if (tool_call.size() >= fs_len && tool_call.compare(0, fs_len, FUNC_START) == 0)
+    tool_call.erase(0, fs_len);
+  const string close_tag(1, FUNC_CLOSE);
+  const vector<string> tail_pieces = { string(FUNC_END), close_tag };
+  for (const string& piece : tail_pieces) {
+    const size_t end = tool_call.find_last_not_of(" \t\r\n");
+    if (end == string::npos || end + 1 < piece.size()) break;
+    if (tool_call.compare(end + 1 - piece.size(), piece.size(), piece) != 0) break;
+    tool_call.erase(end + 1 - piece.size());
+  }
+}
+
 bool validate_tool_call(const string& tool_call) {
   size_t ns = tool_call.find(FUNC_START);
   if (ns == string::npos) return false;
@@ -198,8 +226,10 @@ bool validate_tool_call(const string& tool_call) {
   string clean_name = strip_quotes_from_name(raw_name);
 
   if (!is_known_tool(clean_name)) return false;
-  if (!check_params(clean_name, tool_call)) return false;
-  if (path_params_malformed(clean_name, tool_call)) return false;
+  string content = tool_call;
+  strip_call_structure(content);
+  if (!check_params(clean_name, content)) return false;
+  if (path_params_malformed(clean_name, content)) return false;
   return true;
 }
 
@@ -210,17 +240,24 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
   string tool_name = "";
   // Mutable copy of the tool call, since we may need to inject params.
   string tool_call = tool_call_in;
-  size_t ns = tool_call.find(FUNC_START);
-  if (ns != string::npos) {
-    ns += string(FUNC_START).length();
-    size_t ne = tool_call.find(TAG_CLOSE, ns);
-    if (ne != string::npos) {
-      tool_name = tool_call.substr(ns, ne - ns);
+  {
+    size_t ns = tool_call.find(FUNC_START);
+    if (ns != string::npos) {
+      ns += string(FUNC_START).length();
+      size_t ne = tool_call.find(TAG_CLOSE, ns);
+      if (ne != string::npos) {
+        tool_name = tool_call.substr(ns, ne - ns);
+      }
     }
   }
 
   // Strip stray quotes from the tool name (e.g., "exec_shell" -> exec_shell).
   tool_name = strip_quotes_from_name(tool_name);
+
+  // The name is read, so reduce the call to its content: the function tag's
+  // markers bound the call but are not content, and a parameter whose closing
+  // tag was forgotten would otherwise run its value past them.
+  strip_call_structure(tool_call);
 
   // Check for interrupt before starting tool execution
   if (stop_generation) { out.content = "[Tool interrupted by user]"; return out; }
@@ -231,7 +268,7 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
   bool path_inferred = false;
   if (tool_name == "edit_file" && !state.last_search_path.empty()) {
     if (!param_present(tool_call, "path")) {
-      size_t inject_at = tool_call.find(TAG_CLOSE, ns);
+      size_t inject_at = tool_call.find(TAG_CLOSE);
       if (inject_at != string::npos) {
         string injection = string(PARAM_START) + "path" + TAG_CLOSE + state.last_search_path + PARAM_END;
         tool_call = tool_call.substr(0, inject_at + 1) + injection + tool_call.substr(inject_at + 1);

@@ -37,6 +37,14 @@ constexpr const char* PARAM_END   = "@/parameter@";
 constexpr const char* SPURIOUS_TAG = "<tool_call>\n";
 inline const std::string FUNC_START_ALT(std::string(SPURIOUS_TAG) + FUNC_START);
 
+// The closers of that same native shape.  A model that forgets PARAM_END
+// falls back to them as trailing text, and with the parameter region never
+// exited the tool-end scanner would let them ride into the call -- so the
+// EOG repair ends the call at the first of them (truncate_at_native_closer).
+// The function closer needs no constant of its own: it is FUNC_END.
+constexpr const char* NATIVE_PARAM_CLOSE = "</parameter>";
+constexpr const char* NATIVE_CALL_CLOSE  = "</tool_call>";
+
 // Every parameter name in the tool protocol (must match tool_specs in
 // tools.cc).  Single source of truth for the bare @name@ fallback (the
 // tolerated alias for PARAM_STARTname@): the validation gate, the

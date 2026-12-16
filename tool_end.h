@@ -19,6 +19,16 @@ size_t find_tool_end_robust(const std::string& text, size_t from_pos, bool* out_
 // Repair malformed closing tag at position returned by find_tool_end_robust.
 void repair_malformed_tool_end(std::string& text, size_t pos);
 
+// End a call whose parameter close was missing at the first of the model's
+// native closing tags (NATIVE_PARAM_CLOSE, FUNC_END, NATIVE_CALL_CLOSE): from
+// there it has fallen back to its own format, and everything after is leakage
+// that would otherwise ride into the call's last value.  Malformed calls do
+// not preserve verbatim content -- that is the model's defect, and recovering
+// as best we can is ours.  'from' scopes the search to the call, so a preamble
+// that merely mentions a closer is untouched.  The EOG repair calls this
+// before appending the forced FUNC_END.
+void truncate_at_native_closer(std::string& text, size_t from);
+
 // Incremental counterpart of find_tool_end_robust.  The text only ever grows
 // at the tail, and each scan() processes only the appended tail, so total
 // work across calls is O(total text) instead of O(text) per call.

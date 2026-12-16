@@ -468,18 +468,17 @@ TokenGenerator::Result TokenGenerator::generate() {
             message("\033[31m[System: Premature End-Of-Turn detected after polling timeout. Auto-recovering tags...]\033[0m\n");
             cout.flush();
           }
-          // Drop a truncated closing tag (a FUNC_END prefix) at the end before
-          // appending the forced one.
-          const size_t fe_len = strlen(FUNC_END);
-          for (size_t n = std::min(fe_len - 1, generated_text_.length()); n > 0; --n) {
-            if (generated_text_.compare(generated_text_.length() - n, n, FUNC_END, 0, n) == 0) {
-              generated_text_.erase(generated_text_.length() - n);
-              break;
-            }
-          }
-          string forced_close = "\n" + string(FUNC_END) + "\n";
-          generated_text_ += forced_close;
-          tool_end_ = generated_text_.length() - string(FUNC_END).length();
+          // End the call at the model's first native closer before appending
+          // the forced one: the forgotten parameter close left the scan inside
+          // the parameter region, so those fallback closers would otherwise be
+          // executed as part of the call's last value.
+          truncate_at_native_closer(generated_text_, tool_start_);
+          // No leading newline: it is lim's own byte, and it would ride into
+          // the call's last value as content.  tool_end_ is the closer's own
+          // start, so it is taken before the append -- measuring afterwards
+          // would count the trailing newline and land one byte inside the tag.
+          tool_end_ = generated_text_.length();
+          generated_text_ += string(FUNC_END) + "\n";
           trigger_tool_execution_ = true;
         }
 

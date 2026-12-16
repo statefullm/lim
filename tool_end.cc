@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstring>
 #include <string>
+#include <vector>
 
 using namespace std;
 using namespace Tokens;
@@ -158,6 +159,18 @@ void repair_malformed_tool_end(string& text, size_t pos) {
     return;
   }
   text.replace(pos, garbage_end + 1 - pos, close_tag);
+}
+
+void truncate_at_native_closer(string& text, size_t from) {
+  static const vector<string> closers = {
+    string(NATIVE_PARAM_CLOSE), string(FUNC_END), string(NATIVE_CALL_CLOSE)
+  };
+  size_t cut = string::npos;
+  for (const string& closer : closers) {
+    const size_t pos = text.find(closer, from);
+    if (pos != string::npos && (cut == string::npos || pos < cut)) cut = pos;
+  }
+  if (cut != string::npos) text.resize(cut);
 }
 
 bool ToolEndScanner::scan(const string& text) {
