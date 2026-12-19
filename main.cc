@@ -45,12 +45,15 @@ bool is_debug = false;
 // timestamp (the only session-varying prompt piece) so greedy runs are
 // byte-reproducible for token-identity testing.
 bool g_deterministic_mode = false;
-// LIM_EFFORT=off: suppress reasoning.  The assistant prefill then opens and
-// closes the think block, mirroring the native template's generation prompt,
-// so the model starts generation after a closed block rather than opening one
-// of its own.  Set in main() from env parsing; read by the turn builders in
-// model.cc.  The other effort levels are prompt-side only and change nothing
-// here.
+// The reasoning-effort sentence from LIM_REASONING, which the launcher in
+// .bashrc derives from LIM_EFFORT, prepended to the system prompt by
+// load_system_prompt_text().  Nothing here hardcodes the wording; empty
+// prepends nothing.
+string g_effort_text;
+// Suppressed reasoning: the level is "off".  The assistant prefill then
+// opens and closes the think block, mirroring the native template's generation
+// prompt, so the model starts generation after a closed block rather than
+// opening one of its own.  Read by the turn builders in model.cc.
 bool g_thinking_suppressed = false;
 ofstream chat_log;
 ofstream token_log;
@@ -327,8 +330,14 @@ int main(int argc, char ** argv) {
       think_expand = 0;
     }
 
-    // LIM_EFFORT: the reasoning-effort level, exported by the mode's .env
-    // (see REASONING.md).  Only `off` changes host behaviour.
+    // LIM_REASONING: the effort sentence, derived from LIM_EFFORT by the
+    // launcher in .bashrc (see REASONING.md).
+    if ((env = getenv("LIM_REASONING")) != nullptr && env[0] != '\0') {
+      g_effort_text = env;
+    }
+
+    // LIM_EFFORT: the level, which also names the .env file sourcing it.  At
+    // the off level LIM closes the think block in the assistant prefill.
     if ((env = getenv("LIM_EFFORT")) != nullptr) {
       g_thinking_suppressed = (strcmp(env, "off") == 0);
     }

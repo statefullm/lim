@@ -28,8 +28,8 @@ ModelTokens g_model_tokens;
 // byte-reproducible.
 extern bool g_deterministic_mode;
 
-// LIM_EFFORT=off flag (defined in main.cc): suppresses reasoning by closing
-// the think block in the assistant prefill.
+// The effort sentence and the suppressed-reasoning flag (defined in main.cc).
+extern string g_effort_text;
 extern bool g_thinking_suppressed;
 
 // --- llama.cpp internal symbols, exported from libllama.so ---
@@ -430,13 +430,14 @@ string read_prompt_file(bool* found) {
 }
 
 // Assemble the full system prompt text: the base prompt file
-// (read_prompt_file()), with a site-specific localprompt
-// (./localprompt, falling back to $LIM_CONFIG_DIR/localprompt) prepended when
-// present -- so site text lands at the start of the system message, matching
-// where Qwen's own template puts its reasoning-effort instruction -- the
-// current working directory (plus date/time, except in deterministic
-// temperature-0 mode) appended, and -- when LIM_ESCAPE_CONTRACT=1 -- the
-// reserved-token escape contract appended. The contract is always skipped
+// (read_prompt_file()), preceded by the reasoning-effort sentence
+// (LIM_REASONING) and a site-specific localprompt (./localprompt, falling back
+// to $LIM_CONFIG_DIR/localprompt) when present -- so both land at the start of
+// the system message, where chat templates that steer effort put that
+// instruction -- then the current working directory (plus date/time, except in
+// deterministic temperature-0 mode) appended, and -- when
+// LIM_ESCAPE_CONTRACT=1 -- the reserved-token escape contract appended. The
+// contract is always skipped
 // when the base prompt file is empty (the no-prompt benchmark setup):
 // appending it there would resurrect a system turn made of nothing but
 // contract text.
@@ -453,7 +454,13 @@ bool load_system_prompt_text(string& prompt) {
   // localprompt/cwd/date even when the base file is empty).
   string base_prompt = prompt;
 
-  // Load site-specific localprompt: check current directory first, then LIM_CONFIG_DIR.
+  // Prepend the effort sentence, then the site-specific localprompt (current
+  // directory first, then LIM_CONFIG_DIR).  Only one localprompt is ever read,
+  // so storing the sentence in either would lose it whenever the other wins --
+  // prepending it here reaches every prompt.  The wording arrives from
+  // LIM_REASONING, so nothing here hardcodes it.
+  string prefix;
+  if (!g_effort_text.empty()) prefix = g_effort_text + "\n\n";
   {
     string cwd_localprompt_path = "./localprompt";
     string config_localprompt_path = LIM_CONFIG_DIR + "/localprompt";
@@ -464,10 +471,11 @@ bool load_system_prompt_text(string& prompt) {
     if (localprompt_file.is_open()) {
       stringstream buffer;
       buffer << localprompt_file.rdbuf();
-      prompt = buffer.str() + "\n" + prompt;
+      prefix += buffer.str() + "\n";
       localprompt_file.close();
     }
   }
+  prompt = prefix + prompt;
 
   // Append cwd and date/time.  The cwd can change after startup (/cd,
   // restoring a save made elsewhere), but this prompt text is always
