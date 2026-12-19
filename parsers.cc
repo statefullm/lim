@@ -233,58 +233,58 @@ static bool param_name_matches(const string& text, size_t from, size_t close, co
   return i == close;
 }
 
-// Find a parameter tag by name.  Accepts either the canonical form
-//   PARAM_START + name + TAG_CLOSE ... PARAM_END
-// or a bare tag form (LLM occasionally emits this):
-//   TAG_OPEN + name + TAG_CLOSE ... PARAM_END
+// Find a parameter tag by name.  A block opens at a parameter tag -- the
+// canonical PARAM_START + name + TAG_CLOSE form, or the bare
+// TAG_OPEN + name + TAG_CLOSE alias the LLM occasionally emits -- and its
+// value runs to the next PARAM_END.  PARAM_END is the only reserved string in
+// the grammar, so a tag written inside a value is content and names no
+// parameter: this walk passes over it, exactly as the tool-end scanner does.
 // Sets 'content_begin' to the position just past the opening TAG_CLOSE.
-// Returns true if found, false otherwise.
+// Returns true if the name has a block of its own, false otherwise.
 //
-// O(n) per form: PARAM_START occurrences are found in order (the marker
-// cannot overlap itself -- TAG_OPEN occurs only in its first byte -- so after
-// a mismatched occurrence the next one can start at the earliest right after
-// the current marker), and each occurrence's closing TAG_CLOSE comes from a
-// monotonically advancing cursor (the first TAG_CLOSE after a later search
-// point can never be before an earlier one), so every byte is scanned at most
-// once and the name test early-exits on the first divergence.
+// One walk per lookup: outside a block the earliest opener wins, inside one
+// only PARAM_END is sought, so every byte is visited once and the name test
+// early-exits on the first divergence.
 static bool find_param_tag(const string& tool_call, const string& arg_name, size_t& content_begin) {
-  // First pass: look for canonical PARAM_START + name + TAG_CLOSE form.
-  {
-    const size_t ps_len = strlen(PARAM_START);
-    size_t pos = 0;
-    size_t close_cursor = string::npos;  // first TAG_CLOSE found so far (or none yet)
-    bool close_exhausted = false;        // no TAG_CLOSE remains: later names are empty
-    while ((pos = tool_call.find(PARAM_START, pos)) != string::npos) {
-      const size_t from = pos + ps_len;
-      size_t close;
-      if (close_exhausted) {
-        close = string::npos;
-      } else if (close_cursor != string::npos && close_cursor >= from) {
-        // No TAG_CLOSE in [from, close_cursor) (it was the first after an
-        // earlier point): close_cursor is still this occurrence's first one.
-        close = close_cursor;
-      } else {
-        close = tool_call.find(TAG_CLOSE, from);
-        if (close == string::npos) close_exhausted = true;
-        close_cursor = close;
-      }
-      if (close != string::npos && param_name_matches(tool_call, from, close, arg_name)) {
-        content_begin = close + 1;
-        return true;
-      }
-      pos += ps_len;
+  const size_t ps_len = strlen(PARAM_START);
+  const size_t pe_len = strlen(PARAM_END);
+  size_t pos = 0;
+  bool in_block = false;  // inside a value: only PARAM_END matters there
+
+  while (pos < tool_call.size()) {
+    if (in_block) {
+      const size_t pe = tool_call.find(PARAM_END, pos);
+      if (pe == string::npos) return false;  // the value runs to the end of the call
+      pos = pe + pe_len;
+      in_block = false;
+      continue;
     }
-  }
 
-  // Second pass: fall back to the bare TAG_OPEN + name + TAG_CLOSE form
-  // (first occurrence).
-  const string bare_open = string(1, TAG_OPEN) + arg_name + TAG_CLOSE;
-  const size_t pos = tool_call.find(bare_open);
-  if (pos != string::npos) {
-    content_begin = pos + bare_open.length();
-    return true;
-  }
+    // Outside a block the earliest opener wins: a canonical tag or a bare
+    // alias.  A tag inside a value never reaches here.
+    const size_t ps = tool_call.find(PARAM_START, pos);
+    size_t bare_len = 0;
+    const size_t pb = find_bare_param_open(tool_call, pos, bare_len);
+    size_t name_from = string::npos, name_close = string::npos;
 
+    if (ps != string::npos && (pb == string::npos || ps < pb)) {
+      name_from = ps + ps_len;
+      name_close = tool_call.find(TAG_CLOSE, name_from);
+      if (name_close == string::npos) return false;  // the name never closes
+    } else if (pb != string::npos) {
+      name_from = pb + 1;
+      name_close = pb + bare_len - 1;
+    } else {
+      return false;  // only content is left
+    }
+
+    if (param_name_matches(tool_call, name_from, name_close, arg_name)) {
+      content_begin = name_close + 1;
+      return true;
+    }
+    in_block = true;
+    pos = name_close + 1;
+  }
   return false;
 }
 

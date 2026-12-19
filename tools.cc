@@ -214,6 +214,24 @@ static void strip_call_structure(string& tool_call) {
   }
 }
 
+// The parameter tag whose closing tag is missing, in exact tag form: the first
+// PARAM_START in the call that no PARAM_END follows.  Empty when every
+// parameter tag is closed.  Prompt rule 2 mandates one
+// @parameter=NAME@VALUE@/parameter@ block per parameter, and a block left open
+// runs its value to the end of the call.
+static string unclosed_param_tag(const string& tool_call) {
+  const size_t ps_len = strlen(PARAM_START);
+  for (size_t pos = 0; (pos = tool_call.find(PARAM_START, pos)) != string::npos;
+       pos += ps_len) {
+    if (tool_call.find(PARAM_END, pos + ps_len) != string::npos) continue;
+    const size_t from = pos + ps_len;
+    const size_t close = tool_call.find(TAG_CLOSE, from);
+    if (close == string::npos) return "";  // no name to report
+    return format_param_list({ tool_call.substr(from, close - from) });
+  }
+  return "";
+}
+
 bool validate_tool_call(const string& tool_call) {
   size_t ns = tool_call.find(FUNC_START);
   if (ns == string::npos) return false;
@@ -228,6 +246,8 @@ bool validate_tool_call(const string& tool_call) {
   if (!is_known_tool(clean_name)) return false;
   string content = tool_call;
   strip_call_structure(content);
+  // Same rule the executor reports on: a block left open swallows the call.
+  if (!unclosed_param_tag(content).empty()) return false;
   if (!check_params(clean_name, content)) return false;
   if (path_params_malformed(clean_name, content)) return false;
   return true;
@@ -287,19 +307,32 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
     out.is_error = true;
     return out;
   }
+  // Prompt rule 2: one @parameter=NAME@VALUE@/parameter@ block per parameter.
+  // A block whose closing tag is missing runs its value to the end of the call,
+  // and nothing in that value can be told from what leaked in after it (stray
+  // newlines, a native closer), so this outranks the missing-parameter check:
+  // it invalidates the rest of the call rather than describing one parameter.
+  const string unclosed = unclosed_param_tag(tool_call);
+  if (!unclosed.empty()) {
+    out.params_valid = false;
+    out.content = "Error: Your " + tool_name + " call was not closed -- " + string(PARAM_END) + " is missing after " + unclosed + ", so the rest of the tool call was subsumed as the value of " + unclosed + "!";
+    out.display = "Unclosed parameter block: " + unclosed;
+    out.is_error = true;
+    return out;
+  }
   if (!out.params_valid) {
     vector<string> missing = find_missing_params(tool_name, tool_call);
     string missing_list = format_param_list(missing);
-    // Targeted and fed back as an ordinary tool result: a recognized tool
-    // whose required parameter is absent -- either simply not provided, or
-    // made unparseable by a forgotten closing tag (PARAM_END).  This is the
-    // model's one quick self-fix chance (tool_executor feeds the error
-    // straight back and latches it); only a repeat minor error before any
-    // non-minor tool call is routed through the correction cycle.  Naming
-    // the tool, the missing parameter(s), and the tool's full required set
-    // -- plus the PARAM_END hint -- covers both causes without inviting wild
-    // theories (escaping, truncation, FS bugs).
-    out.content = "Error: Missing required parameter(s) for " + tool_name + ": " + missing_list + ". Re-issue the call with all required parameters (" + required_params_list(tool_name) + "). Did you forget " + string(PARAM_END) + " in your tool call?";
+    // Targeted and fed back as an ordinary tool result: a recognized tool with
+    // a required parameter absent.  A forgotten closing tag is not reported
+    // here -- unclosed_param_tag above catches that first -- so this names only
+    // what is missing.  This is the model's one quick self-fix chance
+    // (tool_executor feeds the error straight back and latches it); only a
+    // repeat minor error before any non-minor tool call is routed through the
+    // correction cycle.  Naming the tool, the missing parameter(s), and the
+    // tool's full required set avoids the theory-spewing a vague "invalid tool
+    // call" invites.
+    out.content = "Error: Missing required parameter(s) for " + tool_name + ": " + missing_list + ". Re-issue the call with all required parameters (" + required_params_list(tool_name) + ").";
     out.display = "Missing parameter(s) for " + tool_name + ": " + missing_list;
     out.is_error = true;
     return out;
