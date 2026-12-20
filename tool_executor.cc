@@ -9,6 +9,7 @@
 #include <fstream>
 #include <sstream>
 #include <cstdio>
+#include <cstring>
 #include <cctype>
 #include <algorithm>
 
@@ -20,6 +21,92 @@ extern void diag(const string& msg, const char* color);
 extern bool is_debug;
 extern ofstream chat_log;
 extern ofstream token_log;
+
+// Strip thinking blocks that leaked around a tool call.  A parameter VALUE is
+// content, not protocol: a think tag inside one is text the model was asked to
+// write (a literal tag handed to write_file, a diff showing a removed comment),
+// so only markers OUTSIDE a value are removed.  A value runs from its opening
+// tag's close to the next PARAM_END.
+//
+// One left-to-right pass: every needle is located through a forward-only cursor,
+// so no byte is examined twice -- O(len) in the call.
+static void strip_leaked_think_blocks(string& tool_call) {
+  const string& think_open  = g_model_tokens.think_start;
+  const string& think_close = g_model_tokens.think_end;
+  if (think_open.empty() || think_close.empty()) return;
+
+  // Locate the next occurrence of 'needle' at or after 'from', never re-scanning
+  // ground already covered.  string::npos means "exhausted" and sticks.
+  size_t cur_param = 0, cur_think = 0, cur_tclose = 0;
+  auto ahead = [&tool_call](size_t& cur, const string& needle, size_t from) {
+    if (cur == string::npos) return string::npos;
+    size_t p = tool_call.find(needle, max(cur, from));
+    cur = (p == string::npos) ? string::npos : p + 1;
+    return p;
+  };
+
+  string out;
+  out.reserve(tool_call.size());
+  size_t i = 0;
+  bool in_value = false;
+  // Copy through an opening tag's close and enter the value.  False when the
+  // name never closes: nothing safe left to parse.
+  auto open_param = [&](size_t opener) {
+    size_t nc = tool_call.find(TAG_CLOSE, opener + strlen(PARAM_START));
+    if (nc == string::npos) return false;
+    out.append(tool_call, i, nc + 1 - i);
+    i = nc + 1;
+    in_value = true;
+    return true;
+  };
+
+  while (i < tool_call.size()) {
+    if (in_value) {
+      // Content: copy the value verbatim through its closing tag.  find() is a
+      // plain literal search that applies no escaping, so a PARAM_END written
+      // inside a value ends it here and the rest reparses as protocol.
+      size_t pe = tool_call.find(PARAM_END, i);
+      if (pe == string::npos) {
+        out.append(tool_call, i, string::npos);
+        break;
+      }
+      out.append(tool_call, i, pe + strlen(PARAM_END) - i);
+      i = pe + strlen(PARAM_END);
+      in_value = false;
+      continue;
+    }
+
+    size_t ps = ahead(cur_param, PARAM_START, i);
+    size_t ts = ahead(cur_think, think_open, i);
+    // open_param needs a real offset: given npos its search base wraps and the
+    // copy runs backwards.  No opener left means a leaked marker rather than a
+    // parameter, so fall through to the strip below.
+    if (ts != string::npos && ps != string::npos && ps < ts) {
+      if (open_param(ps)) continue;
+      out.append(tool_call, i, string::npos);
+      break;
+    }
+    if (ts == string::npos) {
+      out.append(tool_call, i, string::npos);
+      break;
+    }
+
+    // A leaked marker: drop it through its close.  The removal never reaches
+    // past the next opener, so an unterminated marker -- or one whose partner
+    // sits in a following value -- stops at the opener instead of eating the
+    // parameter that comes after it.
+    out.append(tool_call, i, ts - i);
+    size_t te = ahead(cur_tclose, think_close, ts + think_open.size());
+    if (te == string::npos) {
+      i = tool_call.size();
+    } else {
+      size_t stop = te + think_close.size();
+      i = (ps != string::npos && stop > ps) ? ps : stop;
+    }
+  }
+  tool_call.swap(out);
+}
+
 ToolExecutor::Result ToolExecutor::execute(
   SessionState& state,
   string& generated_text,
@@ -83,21 +170,9 @@ ToolExecutor::Result ToolExecutor::execute(
     strip_tags_vec.end());
   strip_tags(tool_call, strip_tags_vec);
 
-  // Strip thinking blocks (think_start...think_end) that can leak into tool calls.
-  // The LLM sometimes emits thinking tags mid-tool-call, corrupting params.
-  if (!g_model_tokens.think_start.empty() && !g_model_tokens.think_end.empty()) {
-    size_t ts;
-    while ((ts = tool_call.find(g_model_tokens.think_start)) != string::npos) {
-      size_t te = tool_call.find(g_model_tokens.think_end, ts);
-      if (te != string::npos) {
-        tool_call.erase(ts, te + g_model_tokens.think_end.length() - ts);
-      } else {
-        // Unclosed think tag -- strip from marker to end of tool call.
-        tool_call.erase(ts);
-        break;
-      }
-    }
-  }
+  // Thinking that leaked around the call is removed; thinking inside a
+  // parameter value is content and stays.
+  strip_leaked_think_blocks(tool_call);
 
 
   ToolResult tool_out;
