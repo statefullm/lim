@@ -5,6 +5,7 @@
 #include <cstdarg>
 #include <sstream>
 #include <iostream>
+#include <fstream>
 
 // --- Segment Constants ---
 // Segment prefix characters for viewer.html segment-based rendering.
@@ -183,6 +184,64 @@ inline std::string fifo_safe(const std::string& in) {
   }
   return out;
 }
+
+// Log escaping: a session log is read to diagnose what the model and its tools
+// actually saw, so a control byte has to stay visible rather than vanish --
+// terminal_safe drops it, and a log that silently lost one cannot explain why a
+// turn went wrong.  Every C0 byte except '\n' and '\t', plus DEL, becomes \xHH
+// (lowercase, as od and xxd print them): the byte stays identifiable, its position
+// is preserved, and the escape is trivially reversible for a reader comparing a log
+// against raw bytes.  As with terminal_safe, bytes >= 0x80 pass through so UTF-8
+// survives (a C0 byte never occurs inside a UTF-8 sequence).  Escaping also leaves
+// the log inert to read: an embedded ESC shows as \x1b instead of driving whoever
+// opens the file in a terminal.
+inline std::string log_safe(const std::string& in) {
+  static const char hex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(in.size());
+  for (unsigned char c : in) {
+    if (c == '\n' || c == '\t') {
+      out.push_back(static_cast<char>(c));
+    } else if (c < 0x20 || c == 0x7f) {
+      out += "\\x";
+      out.push_back(hex[c >> 4]);
+      out.push_back(hex[c & 0x0f]);
+    } else {
+      out.push_back(static_cast<char>(c));
+    }
+  }
+  return out;
+}
+
+// Session log stream (log/<N>, declared as chat_log in main.cc). A log is a
+// transcript read for diagnostics, but what it records -- model text, tool results,
+// exec output, the \x1e newline encoding of .lim_history -- can carry C0 controls
+// that make `file` classify the log as binary and leave a reader seeing nothing.
+// Filtering lives here, in the one place every write passes through, using log_safe
+// so the byte stays visible as an escape; no call site has to remember it and a new
+// writer is covered automatically. Only chat_log is affected: what the model sees
+// and what the browser shows go out by other paths, untouched.
+class ChatLog {
+public:
+  void open(const std::string& path, std::ios::openmode mode = std::ios::app) {
+    file_.open(path, mode);
+  }
+  void close() { file_.close(); }
+  bool is_open() const { return file_.is_open(); }
+  void flush() { if (file_.is_open()) file_.flush(); }
+
+  template<typename T>
+  ChatLog& operator<<(const T& value) {
+    if (!file_.is_open()) return *this;
+    std::ostringstream oss;
+    oss << value;
+    file_ << log_safe(oss.str());
+    return *this;
+  }
+
+private:
+  std::ofstream file_;
+};
 
 // --- Diagnostic Output ---
 void diag(const std::string& msg, const char* color);

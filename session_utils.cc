@@ -21,7 +21,7 @@ using namespace std;
 
 // Forward declarations
 extern bool is_debug;
-extern std::ofstream chat_log;
+extern ChatLog chat_log;
 extern std::ofstream token_log;
 extern std::ofstream tps_log;
 

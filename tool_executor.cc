@@ -19,7 +19,7 @@ using namespace Tokens;
 // Forward declarations for functions defined in main.cc
 extern void diag(const string& msg, const char* color);
 extern bool is_debug;
-extern ofstream chat_log;
+extern ChatLog chat_log;
 extern ofstream token_log;
 
 // Strip thinking blocks that leaked around a tool call.  A parameter VALUE is

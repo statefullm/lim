@@ -822,15 +822,19 @@ void log_tool_diagnostic(const string& message, bool debugOnly /* = false */,
   if (!chat_log.is_open()) return;
 
   string final_message = tag.empty() ? message : tag + " " + message;
+  const bool show = !debugOnly || is_debug;
+  if (show) {
+    // The log records the message as it arrived -- ChatLog escapes control bytes,
+    // so a diagnostic keeps them visible -- while the display paths below get the
+    // sanitized copy.
+    chat_log << final_message << "\n";
+    chat_log.flush();
+  }
   final_message = terminal_safe(final_message);  // issue 9: strip terminal control chars
   final_message = fifo_safe(final_message);  // tabs survive terminal_safe but
   // would split the server's stream (this path writes SEG_HTML directly)
 
-  if (!debugOnly || is_debug) {
-    // Write to chat_log
-    chat_log << final_message << "\n";
-    chat_log.flush();
-
+  if (show) {
     // Styled HTML to browser pipe (uses .tool-label colors from viewer.html);
     // pipe_write reopens the FIFO itself and no-ops when it can't open it.
     if (should_output_to_browser()) {
@@ -858,6 +862,11 @@ void log_diagnostic(const string& message, bool logOnly /* = false */, bool debu
 
   // Prepend tag if provided
   string final_message = tag.empty() ? message : tag + " " + message;
+  // The log records the message as it arrived -- ChatLog escapes control bytes, so
+  // a diagnostic keeps them visible -- while the display paths below get the
+  // sanitized copy.
+  chat_log << final_message << "\n";
+  chat_log.flush();
   final_message = terminal_safe(final_message);  // issue 9: strip terminal control chars
   // (the browser path below goes through stream_html, which applies
   // fifo_safe to the content)
@@ -876,9 +885,6 @@ void log_diagnostic(const string& message, bool logOnly /* = false */, bool debu
       }
     }
   }
-
-  chat_log << final_message << "\n";
-  chat_log.flush();
 }
 
 

@@ -2,6 +2,7 @@
 #define FILESYSTEM_H
 
 #include "llama.h"
+#include "output.h"
 #include <string>
 #include <vector>
 #include <map>
@@ -170,10 +171,8 @@ extern bool is_debug;
 // exec_shell truncation limit (in bytes) - declared in main.cc, configurable via LIM_EXEC_TRUNCATION
 extern size_t exec_truncation_limit;
 
-// Chat log file stream - declared in main.cc and used for all tool diagnostics
-extern std::ofstream chat_log;
-
-// Output mode control functions - declared in output.h
-#include "output.h"
+// Chat log file stream - declared in main.cc and used for all tool diagnostics.
+// ChatLog (output.h) filters control characters so session logs stay plain text.
+extern ChatLog chat_log;
 
 #endif // FILESYSTEM_H

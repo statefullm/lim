@@ -55,7 +55,7 @@ string g_effort_text;
 // prompt, so the model starts generation after a closed block rather than
 // opening one of its own.  Read by the turn builders in model.cc.
 bool g_thinking_suppressed = false;
-ofstream chat_log;
+ChatLog chat_log;
 ofstream token_log;
 ofstream tps_log;
 // LIM_HONEST_SPEED: how the t/s diagnostic is computed.
