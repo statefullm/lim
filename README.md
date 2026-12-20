@@ -405,6 +405,7 @@ Set via `LIM_OUTPUT`:
 | `LIM_CACHE_TYPE_K` | `Q8_0` | KV-cache key storage type (`F16`, `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`) |
 | `LIM_CACHE_TYPE_V` | `Q8_0` | KV-cache value storage type (`F16`, `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`) |
 | `LIM_CHATBOT_MODE` | `0` | Benchmarking mode: `0` = LIM normal (persistent KV-cache, same as llama-cli interactive), `1` = standard chatbot (re-tokenize + re-decode full history each turn), `2` = cache-aware prefix match (emulates llama-server). Modes 1 and 2 force honest speed measurement. |
+| `LIM_CORRECTION_THRESHOLD` | `1024` | Minimum bytes of a rejected tool call that is repaired through the correction cycle (rollback + re-feed the system prompt) instead of an in-place re-issue. Smaller calls get one targeted error and a chance to re-issue; larger ones are rolled back, so the malformed copy never stays in context. |
 | `LIM_EXEC_TRUNCATION` | `32768` | Maximum bytes of exec_shell output before truncation |
 | `LIM_MAX_AUTO_CONTINUE` | `500` | Maximum depth of automatic tool-call chaining |
 | `LIM_TURN_TIMEOUT` | `3600` | Maximum seconds per generation turn before auto-abort |

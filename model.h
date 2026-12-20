@@ -110,6 +110,13 @@ std::vector<llama_token> build_user_assistant_turn(llama_context *ctx, const std
 // Internal helper for build_user_assistant_turn.
 std::string build_user_assistant_turn_text(const std::string &user_content);
 
+// The tool-correction message: the diagnosis of a rejected call, then the base
+// prompt file and nothing else.  The cycle rolls this feed back once it has a
+// clean call to inject, so localprompt/cwd/date stay out of it.  Shared by the
+// correction cycle and by the executor's headroom probe, which has to measure
+// exactly what the cycle feeds.
+std::string build_tool_correction_message(const std::string &note);
+
 // Build a tool result injection:
 //   user_turn_start + "[Tool Result]\n" + content + turn_end + "\n" + assistant_turn_start
 // Content is tokenized with parse_special=false so any <|...|> strings in

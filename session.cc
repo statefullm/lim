@@ -2090,10 +2090,6 @@ bool ChatSession::process_tool_call() {
 bool ChatSession::handle_tool_correction() {
   state_.tool_correction_mode = false;
 
-  // Base prompt file only (no localprompt/cwd/date): the correction
-  // message is rolled back later, so it must stay compact.
-  string system_prompt = read_prompt_file();
-
   // Prefer the diagnosis detection produced for this very call: execute_tool_call
   // names the tool, the defect, and often the remedy.  A call written in the
   // native protocol is named by native_protocol_error -- that covers the calls
@@ -2107,12 +2103,9 @@ bool ChatSession::handle_tool_correction() {
   if (note.empty()) {
     note = "A parameter is missing its closing tag, so everything after it was read as that parameter's value.";
   }
-  // Carried notes already carry their own label ("Error: ", "System Error: ");
-  // prefix only the bare sentences -- the native diagnosis and the fallback.
-  const bool labeled = note.compare(0, 7, "Error: ") == 0 || note.compare(0, 14, "System Error: ") == 0;
-  string correction_msg = labeled ? note : string("System Error: Invalid tool call. ") + note;
-  correction_msg += "\n\nFollow these instructions strictly:\n\n";
-  correction_msg += system_prompt;
+  // Base prompt only (no localprompt/cwd/date): the cycle rolls this feed back
+  // once it has a clean call, so the message stays compact.
+  string correction_msg = build_tool_correction_message(note);
 
   vector<llama_token> correction_tokens = build_tool_result_turn(ctx_, correction_msg);
   if (n_past_ + (int)correction_tokens.size() < (int)cparams_.n_ctx) {

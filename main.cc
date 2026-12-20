@@ -79,6 +79,10 @@ int speed_update_interval = 100;
 // LIM_EXEC_TRUNCATION: max bytes of exec_shell output before truncation.
 size_t exec_truncation_limit = 32768;  // default: 32KB
 
+// LIM_CORRECTION_THRESHOLD: a rejected tool call at least this large (bytes) is
+// repaired through the correction cycle instead of an in-place re-issue.
+size_t correction_threshold = 1024;  // default: 1KB
+
 static void diag_impl(const string& formatted_line, const string& msg) {
   // Diagnostic messages (session status, errors, etc.) always go to the
   // terminal regardless of LIM_OUTPUT mode.
@@ -385,6 +389,16 @@ int main(int argc, char ** argv) {
     if (env != nullptr && strlen(env) > 0) {
       long val = strtol(env, nullptr, 10);
       if (val > 0) exec_truncation_limit = static_cast<size_t>(val);
+    }
+  }
+
+  // LIM_CORRECTION_THRESHOLD: minimum rejected-call size that earns the
+  // correction cycle's rollback (default 1024 bytes)
+  {
+    const char* env = getenv("LIM_CORRECTION_THRESHOLD");
+    if (env != nullptr && strlen(env) > 0) {
+      long val = strtol(env, nullptr, 10);
+      if (val > 0) correction_threshold = static_cast<size_t>(val);
     }
   }
 

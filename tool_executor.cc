@@ -22,6 +22,11 @@ extern bool is_debug;
 extern ChatLog chat_log;
 extern ofstream token_log;
 
+// A rejected call at least this large is repaired through the correction cycle
+// instead of an in-place re-issue: the rollback frees the malformed copy, which
+// is worth more than the feed the cycle spends once the payload is any real size.
+extern size_t correction_threshold;  // declared in main.cc, LIM_CORRECTION_THRESHOLD
+
 // Strip thinking blocks that leaked around a tool call.  A parameter VALUE is
 // content, not protocol: a think tag inside one is text the model was asked to
 // write (a literal tag handed to write_file, a diff showing a removed comment),
@@ -201,23 +206,37 @@ ToolExecutor::Result ToolExecutor::execute(
   // theory-spewing a vague "invalid tool call" invites.  Only when the
   // model's next tool call in this chain is AGAIN a minor validation
   // error does the call revert to the correction cycle above (or eject to
-  // the prompt when that attempt is already spent).
+  // the prompt when that attempt is already spent).  A call at or above
+  // LIM_CORRECTION_THRESHOLD skips the self-fix chance -- see `promoted` below.
   bool structural_failure = !tool_out.recognized || tool_out.malformed_schema;
   bool minor_failure = !structural_failure && !tool_out.params_valid;
 
-  // Carry the diagnosis for the correction cycle: a structural failure returns
-  // below without feeding a tool result, so this content is otherwise never seen
-  // by the model -- it would get a generic guess instead of what detection found.
-  if (structural_failure && !tool_out.content.empty()) {
+  // A rejection whose payload clears LIM_CORRECTION_THRESHOLD joins the correction
+  // cycle although its structure is sound.  Re-issuing the payload costs a full
+  // regeneration on either path, so what decides is what the context keeps: the
+  // short-cut banks the malformed call beside the corrected one -- two copies of
+  // the file, and the broken shape left in place for the model to imitate -- while
+  // the cycle rolls the bad copy back and injects a clean call.  Promotion also
+  // needs room for the feed the cycle spends (diagnosis + base prompt): without it
+  // handle_tool_correction could only eject, trading a recoverable rejection for a
+  // dead turn.
+  bool promoted = minor_failure && tool_call.size() >= correction_threshold &&
+    n_past + (int)build_tool_result_turn(ctx, build_tool_correction_message(tool_out.content)).size() < (int)cparams.n_ctx;
+  if (promoted) minor_failure = false;
+
+  // Carry the diagnosis for the correction cycle: a structural or promoted
+  // failure returns below without feeding a tool result, so this content is
+  // otherwise never seen by the model -- it would get a generic guess instead of
+  // what detection found.
+  if ((structural_failure || promoted) && !tool_out.content.empty()) {
     state.tool_correction_note = tool_out.content;
   }
 
-  if (structural_failure || minor_failure) {
-    // A structural failure moves past any pending minor-error self-fix
-    // chance (the model's reply was structurally broken, not a
-    // completed re-issue): clear the latch so a later minor error in
-    // this chain gets a fresh chance.
-    if (structural_failure) state.minor_tool_error_self_fix_used = false;
+  if (structural_failure || promoted || minor_failure) {
+    // A structural or promoted failure moves past any pending minor-error self-fix
+    // chance (the model's reply was not a completed re-issue): clear the latch so
+    // a later minor error in this chain gets a fresh chance.
+    if (structural_failure || promoted) state.minor_tool_error_self_fix_used = false;
 
     if (is_debug) {
       // Show the raw tool call for diagnosis.

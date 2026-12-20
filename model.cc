@@ -617,6 +617,16 @@ vector<llama_token> build_user_turn_safe(llama_context *ctx, const string &conte
   return tokens;
 }
 
+string build_tool_correction_message(const string &note) {
+  // Carried notes already carry their own label ("Error: ", "System Error: ");
+  // prefix only the bare sentences -- the native diagnosis and the fallback.
+  const bool labeled = note.compare(0, 7, "Error: ") == 0 || note.compare(0, 14, "System Error: ") == 0;
+  string msg = labeled ? note : string("System Error: Invalid tool call. ") + note;
+  msg += "\n\nFollow these instructions strictly:\n\n";
+  msg += read_prompt_file();
+  return msg;
+}
+
 vector<llama_token> build_tool_result_turn(llama_context *ctx, const string &tool_output) {
   string escaped = tool_output;
   escape_parameter_tags(escaped);
