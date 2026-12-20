@@ -58,22 +58,22 @@ alias coder="LIM_CTX=320000 _lim ~/models/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.g
 Running `lim` directly reads no level file; it uses whatever your
 environment already exports.
 
-Create one file per level in `$LIM_CONFIG_DIR`. **`high.env`** and **`low.env`**:
-
-```bash
-export LIM_TEMPERATURE="${LIM_TEMPERATURE:-1.0}"
-export LIM_TOP_P="${LIM_TOP_P:-0.95}"
-export LIM_PRESENCE_PENALTY="${LIM_PRESENCE_PENALTY:-0.0}"
-```
-
-**`xhigh.env`** is the same, plus a repetition penalty for long reasoning
-chains:
+Create one file per level in `$LIM_CONFIG_DIR`. **`xhigh.env`** and
+**`high.env`**, both with a repetition penalty for long reasoning chains:
 
 ```bash
 export LIM_TEMPERATURE="${LIM_TEMPERATURE:-1.0}"
 export LIM_TOP_P="${LIM_TOP_P:-0.95}"
 export LIM_PRESENCE_PENALTY="${LIM_PRESENCE_PENALTY:-0.0}"
 export LIM_REPETITION_PENALTY="${LIM_REPETITION_PENALTY:-1.05}"
+```
+
+**`low.env`** is the same minus the repetition penalty:
+
+```bash
+export LIM_TEMPERATURE="${LIM_TEMPERATURE:-1.0}"
+export LIM_TOP_P="${LIM_TOP_P:-0.95}"
+export LIM_PRESENCE_PENALTY="${LIM_PRESENCE_PENALTY:-0.0}"
 ```
 
 **`off.env`**:
