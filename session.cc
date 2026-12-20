@@ -2680,8 +2680,10 @@ static string summarize_tool_call(const string& response, string& display) {
   size_t call_end = response.find(FUNC_END, f);
   if (call_end == string::npos) call_end = response.length();
   // The tool name is the front of the function tag's content up to the first
-  // TAG_CLOSE (NAME in tokens.h); the offset past FUNC_START is defensive.
-  size_t name_end = response.find(TAG_CLOSE, f + strlen(FUNC_START));
+  // TAG_OPEN -- the character that opens the first parameter (TAG_CLOSE ends a
+  // parameter NAME, and the two coincide only when the delimiters do); the
+  // offset past FUNC_START is defensive.
+  size_t name_end = response.find(TAG_OPEN, f + strlen(FUNC_START));
   if (name_end == string::npos || name_end > call_end) return "";
   string name = trim_chars(
       response.substr(f + strlen(FUNC_START), name_end - (f + strlen(FUNC_START))),

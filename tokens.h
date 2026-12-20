@@ -14,8 +14,10 @@ namespace Tokens {
 //
 // The function tag's NAME spans everything up to its close: the tool name,
 // then the parameter tags.  The tool name is therefore the front of NAME up
-// to the first TAG_CLOSE -- the '@' that opens the first parameter -- which
-// is why the parsers search for TAG_CLOSE, not FUNC_CLOSE, to end it.  The
+// to the first TAG_OPEN -- the character that opens the first parameter --
+// which is why the parsers search for TAG_OPEN, not FUNC_CLOSE, to end it.
+// (TAG_CLOSE ends a parameter's own NAME; it is the same character as TAG_OPEN
+// only when the protocol's two delimiters coincide.)  The
 // parameters are TAG-delimited so that NAME holds exactly one FUNC_CLOSE;
 // angle-bracketed parameters would put one inside NAME, and the single close
 // would need nesting to resolve.  (A value containing a FUNC_CLOSE does end

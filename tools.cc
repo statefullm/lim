@@ -236,7 +236,10 @@ bool validate_tool_call(const string& tool_call) {
   size_t ns = tool_call.find(FUNC_START);
   if (ns == string::npos) return false;
   ns += string(FUNC_START).length();
-  size_t ne = tool_call.find(TAG_CLOSE, ns);
+  // The name ends at the first parameter tag's opener, TAG_OPEN: TAG_CLOSE
+  // closes a parameter's NAME, and it is the same character as TAG_OPEN only
+  // when the protocol's two delimiters coincide.
+  size_t ne = tool_call.find(TAG_OPEN, ns);
   if (ne == string::npos) return false;
 
   string raw_name = tool_call.substr(ns, ne - ns);
@@ -264,7 +267,9 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
     size_t ns = tool_call.find(FUNC_START);
     if (ns != string::npos) {
       ns += string(FUNC_START).length();
-      size_t ne = tool_call.find(TAG_CLOSE, ns);
+      // Same cut as validate_tool_call: the name runs to the first parameter
+      // tag's opener, TAG_OPEN.
+      size_t ne = tool_call.find(TAG_OPEN, ns);
       if (ne != string::npos) {
         tool_name = tool_call.substr(ns, ne - ns);
       }
@@ -288,10 +293,13 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
   bool path_inferred = false;
   if (tool_name == "edit_file" && !state.last_search_path.empty()) {
     if (!param_present(tool_call, "path")) {
-      size_t inject_at = tool_call.find(TAG_CLOSE);
+      // Insert ahead of the first parameter tag, at its opener (TAG_OPEN): a
+      // new tag can only go where a tag starts, and TAG_CLOSE -- which ends a
+      // parameter NAME -- is not that place unless the delimiters coincide.
+      size_t inject_at = tool_call.find(TAG_OPEN);
       if (inject_at != string::npos) {
         string injection = string(PARAM_START) + "path" + TAG_CLOSE + state.last_search_path + PARAM_END;
-        tool_call = tool_call.substr(0, inject_at + 1) + injection + tool_call.substr(inject_at + 1);
+        tool_call.insert(inject_at, injection);
         path_inferred = true;
       }
     }
