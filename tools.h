@@ -27,6 +27,11 @@ struct ToolResult {
 
 bool param_has_newline(const std::string& s);
 ToolResult execute_tool_call(const std::string& tool_call, SessionState& state);
+// Diagnosis for text written in the native protocol (an angle-bracketed
+// parameter closer with no PARAM_START anywhere): the message body, or empty
+// when the text is not that shape.  Shared by the executor and the correction
+// cycle so both name the same defect.
+std::string native_protocol_error(const std::string& text);
 // Lightweight validation: check that a raw tool call matches the schema --
 // a recognized name and all required params.
 // Does NOT execute the tool; returns true only if the call is structurally valid.

@@ -1042,6 +1042,8 @@ private:
   void reset_session_state() {
     state_.correction_attempted_this_turn = false;
     state_.minor_tool_error_self_fix_used = false;
+    state_.tool_correction_note.clear();
+    state_.auto_sloppy_used = false;
     NetworkTools().reset_search();
     NetworkTools::reset_context_usage();
     g_browser_warning_suppressed = false;
@@ -1062,6 +1064,38 @@ private:
   void reset_turn_failure_latches() {
     state_.correction_attempted_this_turn = false;
     state_.minor_tool_error_self_fix_used = false;
+    state_.tool_correction_note.clear();
+  }
+
+  // Push back on a rejected call instead of dropping to the prompt: feeds the
+  // operator's /sloppy text as an ordinary user turn and continues the chain.
+  // Once per turn -- a successful correction, or a new prompt, resets the budget --
+  // so a model that keeps failing is not scolded indefinitely.  The alias is the
+  // source of truth: no second copy of the text to drift out of sync.  Returns
+  // false when there is nothing to send (no alias, budget spent, or the turn will
+  // not fit), so the caller keeps its eject behavior.
+  bool auto_sloppy() {
+    if (state_.auto_sloppy_used) return false;
+    const auto alias_it = aliases_.find("/sloppy");
+    if (alias_it == aliases_.end()) return false;
+    const string scold = alias_it->second;
+    if (trim_chars(scold, " \t\r\n").empty()) return false;
+
+    // Size the feed before claiming the budget: a turn that does not fit must
+    // still eject rather than burn the one scold on nothing.
+    const bool close_needed = state_.prev_was_interrupted || position_ends_mid_turn();
+    const vector<llama_token> tokens = build_new_user_turn_tokens(scold);
+    if (n_past_ + (int)tokens.size() >= (int)cparams_.n_ctx) {
+      diag("System: Auto-scold skipped: does not fit in the remaining context. Type '/clear' to reset.", "\033[1;33m");
+      return false;
+    }
+
+    state_.auto_sloppy_used = true;
+    diag("System: Malformed tool call -- sending the operator's /sloppy turn instead of ejecting.", "\033[1;33m");
+    if (!feed_user_message(scold)) return false;
+    state_.auto_continue = true;
+    log_entry("SYSTEM", "Auto-scold sent after a malformed tool call");
+    return true;
   }
 
   // --- Main loop methods ---
@@ -2060,7 +2094,24 @@ bool ChatSession::handle_tool_correction() {
   // message is rolled back later, so it must stay compact.
   string system_prompt = read_prompt_file();
 
-  string correction_msg = "System Error: Invalid tool call. Either the path(s) parameter contains newlines or you forgot a closing parameter or function tag in your tool call.\n\nFollow these instructions strictly:\n\n";
+  // Prefer the diagnosis detection produced for this very call: execute_tool_call
+  // names the tool, the defect, and often the remedy.  A call written in the
+  // native protocol is named by native_protocol_error -- that covers the calls
+  // whose parsing never got far enough to produce a diagnosis of its own.  The
+  // fallback is last resort only, and stays tool-agnostic: only four of the six
+  // tools have a path/paths parameter, so naming one sends the others hunting for
+  // a parameter they never wrote, and the function tag is never what is missing.
+  string note = state_.tool_correction_note;
+  state_.tool_correction_note.clear();
+  if (note.empty()) note = native_protocol_error(gen_result_.text);
+  if (note.empty()) {
+    note = "A parameter is missing its closing tag, so everything after it was read as that parameter's value.";
+  }
+  // Carried notes already carry their own label ("Error: ", "System Error: ");
+  // prefix only the bare sentences -- the native diagnosis and the fallback.
+  const bool labeled = note.compare(0, 7, "Error: ") == 0 || note.compare(0, 14, "System Error: ") == 0;
+  string correction_msg = labeled ? note : string("System Error: Invalid tool call. ") + note;
+  correction_msg += "\n\nFollow these instructions strictly:\n\n";
   correction_msg += system_prompt;
 
   vector<llama_token> correction_tokens = build_tool_result_turn(ctx_, correction_msg);
@@ -2092,6 +2143,15 @@ bool ChatSession::handle_tool_correction() {
       size_t ce = gen_result_.tool_end;
       string corr_tool_call_raw = corr_text.substr(cs, ce - cs + string(FUNC_END).length());
       if (!validate_tool_call(corr_tool_call_raw)) {
+        // Prefer pushing back over ending the turn: the operator's own words, fed
+        // as a user turn -- what typing /sloppy by hand would do here.
+        if (auto_sloppy()) {
+          // The correction prompt and the rejected call are in the tracker but not
+          // in the canonical text; clearing lets a benchmark-mode turn rebuild it
+          // from the tracker instead of appending to a stale base.
+          state_.conversation_text.clear();
+          return false;
+        }
         diag("System: Correction produced another invalid tool call. Ejecting to prompt.", "\033[1;31m");
 
         // Eject WITHOUT rolling back: a rollback would leave the
@@ -2114,6 +2174,9 @@ bool ChatSession::handle_tool_correction() {
         return false;
       }
       diag("System: Tool correction successful, injecting clean tool call.", "\033[35m");
+      // A recovered chain earns a fresh scold budget: this malformation was fixed,
+      // so a later one in the same turn is not the same failure.
+      state_.auto_sloppy_used = false;
 
       if (state_.prompt_checkpoints.empty()) {
         // Fresh context (no prompt checkpoints yet -- first turn):
@@ -2229,6 +2292,12 @@ bool ChatSession::handle_tool_correction() {
       // one-shot correction generation -- so the turn simply ejects
       // with the aborted text left in the context (state is
       // self-consistent: the tripwire token was never fed).
+      // Same preference as above: push back with the operator's turn first.
+      if (auto_sloppy()) {
+        state_.conversation_text.clear();
+        state_.correction_attempted_this_turn = false;
+        return false;
+      }
       diag(std::string("System: Correction failed to produce valid tool call") +
            (gen_result_.thinking_sim_abort ? " (thinking-simulation tripwire tripped)" : "") +
            ". Ejecting to prompt.", "\033[1;31m");
@@ -4128,6 +4197,8 @@ bool ChatSession::run() {
       // A new prompt abandons a pending latched 90% crossing: its
       // /continue cp is dropped (the turn it belongs to is over).
       ctx_limit_latch_ = false;
+      // A new turn earns a fresh auto-scold: the budget is per chain, not per life.
+      state_.auto_sloppy_used = false;
 
       // Chatbot mode: re-decode full history each turn for comparison
       if (chatbot_mode == 1 && !state_.all_context_tokens.empty()) {

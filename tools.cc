@@ -216,9 +216,9 @@ static void strip_call_structure(string& tool_call) {
 
 // The parameter tag whose closing tag is missing, in exact tag form: the first
 // PARAM_START in the call that no PARAM_END follows.  Empty when every
-// parameter tag is closed.  Prompt rule 2 mandates one
-// @parameter=NAME@VALUE@/parameter@ block per parameter, and a block left open
-// runs its value to the end of the call.
+// parameter tag is closed.  Every parameter is
+// closed before the next one opens, and a block left open runs its value to the
+// end of the call.
 static string unclosed_param_tag(const string& tool_call) {
   const size_t ps_len = strlen(PARAM_START);
   for (size_t pos = 0; (pos = tool_call.find(PARAM_START, pos)) != string::npos;
@@ -230,6 +230,149 @@ static string unclosed_param_tag(const string& tool_call) {
     return format_param_list({ tool_call.substr(from, close - from) });
   }
   return "";
+}
+
+// A call can fail for want of a required parameter without omitting it: a broken
+// delimiter leaves the tag unparseable, so the parameter reads as absent and the
+// missing-parameter error names a symptom.  Both shapes below are examined only
+// after the call has already failed, so no accepted call is affected and the
+// generic message stays the fallback whenever nothing concrete can be said.
+//
+// One: PARAM_START + a name from PARAM_NAMES + bytes before TAG_CLOSE.  A valid
+// tag closes its NAME immediately, so anything between them leaves the NAME
+// unmatched.  The longest known name wins, so a shorter name is never read as a
+// prefix of a longer one.
+// Two: an opener inside a block that was never closed, in either accepted form
+// (canonical or bare alias).  The walk stays in that block's value, so a tag
+// written there is content and names no parameter.  Reported only when the
+// swallowed tag is one of the missing required parameters -- what makes the
+// absence a consequence rather than a cause.
+static string delimiter_defect(const string& tool_call, const string& tool_name,
+                               const vector<string>& missing) {
+  const size_t ps_len = strlen(PARAM_START);
+
+  // One: a known NAME carrying bytes before its TAG_CLOSE.
+  for (size_t pos = 0; (pos = tool_call.find(PARAM_START, pos)) != string::npos;
+       pos += ps_len) {
+    const size_t from = pos + ps_len;
+    const size_t close = tool_call.find(TAG_CLOSE, from);
+    // The NAME runs to TAG_CLOSE, or to the end of the call when it never comes.
+    const string name = tool_call.substr(from, close == string::npos ? string::npos : close - from);
+    size_t known = 0;
+    for (const char* candidate : PARAM_NAMES) {
+      const size_t len = strlen(candidate);
+      if (len > known && name.compare(0, len, candidate) == 0) known = len;
+    }
+    if (known == 0 || known == name.size()) continue;  // no known name mangled
+    // Show the intruding bytes on one line: a NAME that runs past TAG_CLOSE has
+    // usually swallowed newlines with it, and those would break the layout.
+    string tail;
+    for (char c : name.substr(known)) {
+      if (c == '\n' || c == '\r') break;
+      if (tail.size() >= 24) { tail += "..."; break; }
+      tail += c;
+    }
+    return "Error: Your " + tool_name + " call has a broken parameter tag: " +
+           format_param_list({ name.substr(0, known) }) + " must end immediately at " +
+           string(1, TAG_CLOSE) + ", but yours continues with \"" + tail +
+           "\". Nothing belongs between the NAME and that " + string(1, TAG_CLOSE) +
+           ", so this parameter reads as missing.";
+  }
+
+  // Two: an opener swallowed by the block left open before it.
+  if (missing.empty()) return "";
+  const size_t pe_len = strlen(PARAM_END);
+  size_t pos = 0;
+  bool in_block = false;
+  string outer;
+  while (pos < tool_call.size()) {
+    if (in_block) {
+      const size_t pe = tool_call.find(PARAM_END, pos);
+      if (pe == string::npos) break;  // the block runs to the end of the call
+      // Scan every opener inside the region rather than only the first: an
+      // empty tag names a parameter that IS present, while the casualty
+      // validation actually missed can sit further in.  find_bare_param_open
+      // matches aliases against PARAM_NAMES itself, so no second name list
+      // lives here.
+      size_t scan = pos;
+      while (scan < pe) {
+        size_t bare_len = 0;
+        const size_t bare = find_bare_param_open(tool_call, scan, bare_len);
+        const size_t canon = tool_call.find(PARAM_START, scan);
+        size_t name_from = string::npos, name_to = string::npos;
+        if (canon != string::npos && (bare == string::npos || canon <= bare)) {
+          const size_t iclose = tool_call.find(TAG_CLOSE, canon + ps_len);
+          if (iclose != string::npos && iclose < pe) {
+            name_from = canon + ps_len;
+            name_to = iclose;
+          }
+        } else if (bare != string::npos && bare < pe) {
+          name_from = bare + 1;              // past the alias's opening TAG_OPEN
+          name_to = bare + bare_len - 1;     // its own TAG_CLOSE
+        }
+        if (name_from == string::npos) break;  // no opener left in this region
+        const string iname = tool_call.substr(name_from, name_to - name_from);
+        for (const auto& want : missing) {
+          if (want == iname) {
+            return "Error: Your " + tool_name + " call left " + format_param_list({ outer }) +
+                   " open: " + format_param_list({ iname }) +
+                   " was swallowed as part of its value, so " + iname +
+                   " reads as missing. Close each parameter with " + string(PARAM_END) +
+                   " before the next one opens.";
+          }
+        }
+        scan = name_to + 1;  // this opener names a parameter that is present
+      }
+      pos = pe + pe_len;
+      in_block = false;
+      continue;
+    }
+    const size_t ps = tool_call.find(PARAM_START, pos);
+    if (ps == string::npos) break;
+    const size_t nc = tool_call.find(TAG_CLOSE, ps + ps_len);
+    if (nc == string::npos) break;  // shape one reports that
+    outer = tool_call.substr(ps + ps_len, nc - ps - ps_len);
+    pos = nc + 1;
+    in_block = true;
+  }
+  return "";
+}
+
+// The diagnosis for a call written in the native protocol instead of ours: an
+// angle-bracketed parameter closer with no PARAM_START anywhere.  A legal call
+// always carries PARAM_START, so the pair of conditions is unambiguous -- no
+// accepted call can look like this.  Returns the body only; callers add their
+// own prefix, since the correction cycle embeds it in a longer sentence.
+string native_protocol_error(const string& text) {
+  if (text.find(PARAM_START) != string::npos) return "";
+  if (text.find(NATIVE_PARAM_CLOSE) == string::npos) return "";
+  return "Your tool call used the native protocol: its parameters close with " + string(NATIVE_PARAM_CLOSE) +
+         ". This system does not use that form -- every parameter is opened by " + string(PARAM_START) +
+         " and closed by " + PARAM_END + ", inside a call bounded by " + FUNC_START + " and " + FUNC_END +
+         ". Rewrite the call in that form.";
+}
+
+// The diagnosis for a call that closed its function tag with an angle bracket
+// before opening any parameter.  NAME runs to the first TAG_OPEN, so such a call
+// yields a name holding the bracket and whatever follows it -- which is why the
+// generic unknown-tool message names garbage instead of the defect.  In this
+// protocol FUNC_START is followed immediately by the tool name, with no bracket
+// between the name and the first parameter block.
+static string angle_bracket_tag_error(const string& text) {
+  const size_t start = text.find(FUNC_START);
+  if (start == string::npos) return "";
+  const size_t name_from = start + strlen(FUNC_START);
+  const size_t tag_open = text.find(TAG_OPEN, name_from);
+  // The region this protocol expects to hold the bare tool name: up to the first
+  // parameter opener, or to the end of the call when the call has none at all.
+  const string head = tag_open == string::npos
+      ? text.substr(name_from)
+      : text.substr(name_from, tag_open - name_from);
+  if (head.find(FUNC_OPEN) == string::npos && head.find(FUNC_CLOSE) == string::npos) return "";
+  return "Your call closed the function tag with an angle bracket before any parameter. Here " +
+         string(FUNC_START) + " is followed immediately by the tool name, then " +
+         string(PARAM_START) + "NAME" + string(1, TAG_CLOSE) + "VALUE" + PARAM_END +
+         " blocks -- no bracket between the name and the first parameter.";
 }
 
 bool validate_tool_call(const string& tool_call) {
@@ -311,15 +454,22 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
   out.parsed_tool_name = tool_name;
 
   if (!out.recognized) {
-    out.content = unknown_tool_error(tool_name);
+    // A call written in the native protocol is not an unknown tool: name the
+    // shape it had instead of reporting an empty tool name.  Tested against the
+    // raw text: strip_call_structure removes the trailing FUNC_CLOSE, which in a
+    // native call is also the '>' that completes its last parameter closer.
+    string note = native_protocol_error(tool_call_in);
+    if (note.empty()) note = angle_bracket_tag_error(tool_call_in);
+    out.content = note.empty() ? unknown_tool_error(tool_name) : "Error: " + note;
     out.is_error = true;
     return out;
   }
-  // Prompt rule 2: one @parameter=NAME@VALUE@/parameter@ block per parameter.
-  // A block whose closing tag is missing runs its value to the end of the call,
-  // and nothing in that value can be told from what leaked in after it (stray
-  // newlines, a native closer), so this outranks the missing-parameter check:
-  // it invalidates the rest of the call rather than describing one parameter.
+  // Every parameter pair is closed before the next one
+  // opens.  A block whose closing tag is missing runs its value to the end of
+  // the call, and nothing in that value can be told from what leaked in after it
+  // (stray newlines, a native closer), so this outranks the missing-parameter
+  // check: it invalidates the rest of the call rather than describing one
+  // parameter.
   const string unclosed = unclosed_param_tag(tool_call);
   if (!unclosed.empty()) {
     out.params_valid = false;
@@ -330,11 +480,21 @@ ToolResult execute_tool_call(const string& tool_call_in, SessionState& state) {
   }
   if (!out.params_valid) {
     vector<string> missing = find_missing_params(tool_name, tool_call);
+    // A broken delimiter explains most absences: name the bytes that failed
+    // rather than listing what the parser could not see.
+    const string defect = delimiter_defect(tool_call, tool_name, missing);
+    if (!defect.empty()) {
+      out.content = defect;
+      out.display = "Broken parameter tag in " + tool_name + " call";
+      out.is_error = true;
+      return out;
+    }
     string missing_list = format_param_list(missing);
     // Targeted and fed back as an ordinary tool result: a recognized tool with
-    // a required parameter absent.  A forgotten closing tag is not reported
-    // here -- unclosed_param_tag above catches that first -- so this names only
-    // what is missing.  This is the model's one quick self-fix chance
+    // a required parameter absent.  A block left open to the end of the call is
+    // reported above by unclosed_param_tag, and a delimiter that hides a
+    // parameter by delimiter_defect just above, so what is left here is a
+    // parameter that is genuinely absent.  This is the model's one quick self-fix chance
     // (tool_executor feeds the error straight back and latches it); only a
     // repeat minor error before any non-minor tool call is routed through the
     // correction cycle.  Naming the tool, the missing parameter(s), and the

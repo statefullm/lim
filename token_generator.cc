@@ -4,6 +4,7 @@
 #include "output.h"
 #include "session_utils.h"
 #include "signals.h"
+#include "tools.h"
 #include "model.h"
 #include "mtp.h"
 #include <iostream>
@@ -122,6 +123,24 @@ TokenGenerator::TokenGenerator(llama_context* ctx, const llama_vocab* vocab,
     // then skipped, matching the reference's search_from 0).
     tool_end_scan_.begin(0);
   }
+}
+
+// Record the text a stuck call left behind.  Written at detection because the
+// correction cycle that follows replaces the generation result before the main
+// loop logs assistant output, so nothing else preserves it.  Head and tail with
+// an elision bound what a runaway generation can write, and the total length is
+// stated so the omission reads as an omission rather than a short call.
+static void log_stuck_call(const string& text, int outside_param_tokens) {
+  if (!chat_log.is_open()) return;
+  constexpr size_t HEAD = 400, TAIL = 200;
+  string body = text;
+  if (text.size() > HEAD + TAIL) {
+    body = text.substr(0, HEAD) + "\n... [" + to_string(text.size() - HEAD - TAIL) +
+           " bytes elided] ...\n" + text.substr(text.size() - TAIL);
+  }
+  chat_log << "=== STUCK TOOL CALL (" << outside_param_tokens << " tokens outside parameters, "
+           << text.size() << " bytes generated) ===\n" << body << "\n\n";
+  chat_log.flush();
 }
 
 TokenGenerator::Result TokenGenerator::generate() {
@@ -891,6 +910,9 @@ TokenGenerator::Result TokenGenerator::generate() {
     // FUNC_END, something is broken.
     if (tool_call_outside_param_count_ >= outside_param_limit) {
       diag("System: Stuck generating tool call after " + std::to_string(tool_call_outside_param_count_) + " tokens outside parameters.", "\033[1;31m");
+      // Preserved here rather than by the main loop's assistant logging, which
+      // runs after the correction cycle has replaced this generation.
+      log_stuck_call(generated_text_, tool_call_outside_param_count_);
       stop_generation = 1;
       stuck_in_tool_call = true;
       if (!feed_token()) early_exit = true;
@@ -1340,6 +1362,33 @@ TokenGenerator::Result TokenGenerator::generate() {
       g_stdout_ended_with_newline = true;
     }
     unprinted_text_ = "";
+  }
+
+  // A call does not need its closer to be complete.  When generation ends with a
+  // call region still open -- the model reached EOG, or the outside-parameter
+  // guard tripped, after closing every parameter -- execute what it wrote instead
+  // of discarding a valid call for want of a cosmetic token.  The closer is
+  // inserted at the end of the last closed parameter so everything downstream sees
+  // the shape it already handles.  An interrupt or a failed feed leaves the context
+  // mid-flight, so those keep the old behavior.
+  if (tool_start_ != string::npos && tool_end_ == string::npos && !was_interrupted && !early_exit) {
+    const size_t pe_len = strlen(PARAM_END);
+    const size_t last_close = generated_text_.rfind(PARAM_END);
+    // Exactly one call region: a second opener means the text spans more than the
+    // call this region started, and closing it here would swallow both.
+    const size_t next_open = tool_start_ + strlen(FUNC_START);
+    if (last_close != string::npos && last_close >= tool_start_ &&
+        generated_text_.find(FUNC_START, next_open) == string::npos) {
+      const size_t call_end = last_close + pe_len;
+      if (validate_tool_call(generated_text_.substr(tool_start_, call_end - tool_start_))) {
+        diag("System: Tool call closed every parameter but not the function tag; completing it and executing.", "\033[1;33m");
+        generated_text_.insert(call_end, FUNC_END);
+        tool_end_ = call_end;
+        generated_text_.resize(call_end + strlen(FUNC_END));
+        trigger_tool_execution_ = true;
+        stuck_in_tool_call = false;  // the call is complete: nothing is stuck
+      }
+    }
   }
 
   // Build result

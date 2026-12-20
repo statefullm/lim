@@ -96,6 +96,16 @@ struct SessionState {
   int interrupted_checkpoint_idx = -1;
   // Correction mode: set by tool_executor when a bad tool call needs retry.
   bool tool_correction_mode = false;
+  // The rejected call's own diagnosis, carried from execute_tool_call for the
+  // correction cycle to feed instead of a generic sentence.  A structural
+  // failure feeds nothing else -- tool_executor returns before feeding a tool
+  // result -- so without this the specific cause found at detection is lost and
+  // the model is told a guess.  Consumed (cleared) by handle_tool_correction
+  // and by the per-turn latch reset.
+  std::string tool_correction_note;
+  // One auto-scold per turn: whether the operator's /sloppy text has already been
+  // fed for this chain.  A new prompt and a successful correction each reset it.
+  bool auto_sloppy_used = false;
 };
 
 // Run the main chat session loop.

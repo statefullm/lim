@@ -205,6 +205,13 @@ ToolExecutor::Result ToolExecutor::execute(
   bool structural_failure = !tool_out.recognized || tool_out.malformed_schema;
   bool minor_failure = !structural_failure && !tool_out.params_valid;
 
+  // Carry the diagnosis for the correction cycle: a structural failure returns
+  // below without feeding a tool result, so this content is otherwise never seen
+  // by the model -- it would get a generic guess instead of what detection found.
+  if (structural_failure && !tool_out.content.empty()) {
+    state.tool_correction_note = tool_out.content;
+  }
+
   if (structural_failure || minor_failure) {
     // A structural failure moves past any pending minor-error self-fix
     // chance (the model's reply was structurally broken, not a
@@ -226,7 +233,10 @@ ToolExecutor::Result ToolExecutor::execute(
       // feed the targeted error below as an ordinary tool result so
       // the model re-issues the call complete.
       state.minor_tool_error_self_fix_used = true;
-      diag("System: Missing required parameter(s); giving the model one chance to re-issue the call.", "\033[1;33m");
+      // Say what was actually wrong: a broken delimiter is not a missing
+      // parameter, and this line is the operator's only view of the rejection.
+      diag("System: " + (tool_out.display.empty() ? string("invalid tool call") : tool_out.display) +
+           "; giving the model one chance to re-issue the call.", "\033[1;33m");
     } else if (!state.correction_attempted_this_turn) {
       // Attempt tool-call correction: the main loop rolls back via the
       // slot checkpoint (or the prompt-anchor suffix re-decode when the
@@ -247,6 +257,10 @@ ToolExecutor::Result ToolExecutor::execute(
     // minor-error self-fix chance is resolved and a later minor error
     // in this chain starts with a fresh chance.
     state.minor_tool_error_self_fix_used = false;
+    // A call that executed is proof the model is issuing them correctly again:
+    // clear the auto-scold budget with it, so a later sloppiness in this chain is
+    // pushed back on rather than absorbed by an old debt.
+    state.auto_sloppy_used = false;
     if (stop_generation) {
       diag("Tool Interrupted by User", "\033[31m");
       stop_generation = 0;
