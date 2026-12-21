@@ -105,6 +105,7 @@ This installs:
 - `lim` binary to `~/bin/lim` (ensure `~/bin` is in your PATH via `.bashrc`)
 - LLM-side git guard `llm/git` to `~/bin/git`
 - `relim` to `~/bin/relim`
+- `pdftomd` to `~/bin/pdftomd` (Docling to markdown; see **Docling (PDF Reading)** below)
 - System prompt to `~/.config/lim/prompt`
 - Reincarnate instructions to `~/.config/lim/reincarnate`
 - Search cache directory at `~/.config/lim/searchCache`
@@ -368,6 +369,7 @@ Set via `LIM_OUTPUT`:
 | `GH_TOKEN` | *(empty)* | Optional GitHub token for higher API rate limits when read_files fetches GitHub URLs (issues, PRs, discussions, files). Use a fine-grained token with read-only access to public repositories only -- the model can read and use this token. |
 | `LIM_SEARCH_COOLDOWN` | `3` | Minimum seconds between web searches to avoid rate-limiting SearxNG |
 | `LIM_DOCLING_CMD` | `~/venv/bin/docling-serve run --enable-ui --host 127.0.0.1` | Command to start the Docling PDF service. Binds to localhost only. Override if installed elsewhere (e.g., via Docker or a different venv). |
+| `LIM_DOCLING_TIMEOUT` | `3600` | Max seconds for a PDF conversion through Docling. |
 | `LIM_SEARXNG_CMD` | `cd ~/searxng && exec python -m searx.webapp` | Command to start the SearxNG search service. Override if installed elsewhere. |
 | `LIM_DEBUG` | `0` | Set to `1` for verbose token-level logging in `$LIM_LOG_DIR/<N>.tokens` |
 | `LIM_LLAMA_DEBUG_LOG` | `0` | Only with `LIM_DEBUG=1`: set to `1` to also print DEBUG-level llama.cpp/ggml log lines (e.g. "CUDA Graph id N reused" on every decode). Default keeps INFO and above. |
@@ -683,6 +685,14 @@ deactivate
 ```
 
 LIM expects the Docling binary at `~/venv/bin/docling-serve` and starts it on port 5001. Override the start command with `LIM_DOCLING_CMD` if installed elsewhere.
+
+LIM converts PDFs on the CPU with formula enrichment enabled, which is very slow for math-heavy papers. For those, stop LIM to free the GPU and run `pdftomd`, installed to `~/bin` by `make install`:
+
+```bash
+pdftomd file.pdf . cuda     # -> file.md, file.html, file_artifacts/
+```
+
+Markdown cannot express sub/superscripts, so `pdftomd` converts with script recovery on and then restores each MathML block as `$$...$$` from its TeX annotation, keeping the `<sup>`/`<sub>` marks that markdown would otherwise lose. The `.html` is an intermediate file. Figures are written as external PNGs referenced by relative paths, so keep that directory beside the markdown.
 
 ---
 

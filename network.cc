@@ -149,11 +149,17 @@ static size_t g_web_pdf_max_bytes = []() -> size_t {
   return 50000000;
 }();
 
-static long g_web_timeout_seconds = []() -> long {
-  const char* env = getenv("LIM_WEB_TIMEOUT");
+// Read a positive long from the environment, falling back to def.
+static long env_long(const char* name, long def) {
+  const char* env = getenv(name);
   if (env && strlen(env) > 0) { long v = atol(env); if (v > 0) return v; }
-  return 600;
-}();
+  return def;
+}
+
+static long g_web_timeout_seconds = env_long("LIM_WEB_TIMEOUT", 600);
+// PDF conversion runs a formula model per display equation, making it far
+// slower than a fetch or a search, so it gets its own bound.
+static long g_docling_timeout_seconds = env_long("LIM_DOCLING_TIMEOUT", 3600);
 
 // LIM_BRAVE_API_KEY is read once and intentionally left in the environment
 // (like GH_TOKEN): the dedicated $LIM_AI_USER can already read it from its own
@@ -419,7 +425,12 @@ void NetworkTools::start_docling_if_needed() {
   }
   if (g_docling_pid != -1) return;
   string docling_cmd = getenvOrDefault("LIM_DOCLING_CMD", HOME+"/venv/bin/docling-serve run --enable-ui --host 127.0.0.1");
-  string cmd = "UVICORN_LOG_LEVEL=error CUDA_VISIBLE_DEVICES=\"\" OMP_NUM_THREADS=8 exec "+Taskset::p_core_taskset()+docling_cmd;
+  // Enrichment follows OMP_NUM_THREADS; default it to the pinned CPU count,
+  // where it beats both fewer and more threads.  An explicit setting wins.
+  // The sync wait must cover LIM_DOCLING_TIMEOUT or the server 504s midway.
+  const char* omp = getenv("OMP_NUM_THREADS");
+  string env_prefix = (omp && *omp) ? "" : "OMP_NUM_THREADS="+std::to_string(Taskset::p_core_cpu_count())+" ";
+  string cmd = env_prefix+"UVICORN_LOG_LEVEL=error CUDA_VISIBLE_DEVICES=\"\" DOCLING_SERVE_MAX_SYNC_WAIT="+std::to_string(g_docling_timeout_seconds)+" exec "+Taskset::p_core_taskset()+docling_cmd;
   start_service("Docling", "http://127.0.0.1:5001/docs", DOCLING_LOG_PATH, cmd, g_docling_pid);
 }
 
@@ -582,6 +593,8 @@ string NetworkTools::process_pdf_with_docling(const string& pdf_binary) {
   // We only send the minimum required options to avoid Pydantic validation traps
   payload["options"] = {
     {"to_formats", {"md"}},
+    // Without this, display equations come back as "<!-- formula-not-decoded -->"
+    {"do_formula_enrichment", true},
     // Using false here helps prevent crashes on malformed arXiv PDFs
     {"abort_on_error", false}
   };
@@ -608,7 +621,7 @@ string NetworkTools::process_pdf_with_docling(const string& pdf_binary) {
   curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, json_str.length());
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, StringWriteCallback);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT, g_web_timeout_seconds);
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT, g_docling_timeout_seconds);
   // Enable interrupt checking during transfer
   curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, interrupt_check_callback);
   curl_easy_setopt(curl, CURLOPT_XFERINFODATA, NULL);

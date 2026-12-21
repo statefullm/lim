@@ -322,6 +322,20 @@ static int p_core_thread_count() {
 }
 
 // ---------------------------------------------------------------------------
+// Return the number of logical CPUs a P-core workload can actually run on:
+// the thread count of the detected P-core mask, or the online CPU count when
+// pinning is unavailable or disabled (non-hybrid hosts, no taskset, "::").
+// Size inference threads with this; p_core_thread_count() counts physical cores.
+// ---------------------------------------------------------------------------
+static int p_core_cpu_count() {
+  if (!pinning_cmd().empty()) {
+    std::string p, e;
+    if (get_core_split(p, e) && !p.empty()) return sibling_count(p);
+  }
+  return static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
+}
+
+// ---------------------------------------------------------------------------
 // Log a one-line diagnostic describing the detected topology.
 // ---------------------------------------------------------------------------
 static void log_core_detection(std::ostream& os) {

@@ -143,6 +143,7 @@ install: $(TARGET) vscode
 	cp $(TARGET) ~/bin/
 	cp llm/git ~/bin/git
 	cp relim ~/bin/relim
+	cp pdftomd ~/bin/pdftomd
 	mkdir -p $(LIM_CONFIG_DIR)
 	cp $(CONFIG_FILES) $(LIM_CONFIG_DIR)/
 	mkdir -p $(LIM_CONFIG_DIR)/searchCache
@@ -175,7 +176,7 @@ uninstall: FORCE
 		rmdir "$$cfg"/libs 2>/dev/null || true; \
 		rmdir "$$cfg" 2>/dev/null || true;; \
 	esac; \
-	rm -f ~/bin/lim ~/bin/git ~/bin/relim
+	rm -f ~/bin/lim ~/bin/git ~/bin/relim ~/bin/pdftomd
 
 uninstall-all: uninstall uninstall-vscode
 
