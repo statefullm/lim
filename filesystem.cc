@@ -1954,6 +1954,39 @@ static bool mkdir_p(const string& fullpath, string& created, string& error) {
   return true;
 }
 
+// Write content over a file in place.  No O_TRUNC and no rename: the inode
+// survives, so owner, mode and group are untouched -- a shared repo file stays
+// owned by its human user instead of becoming ai:ai, which a temp-plus-rename
+// would silently change since chown to another user needs root -- and a kill
+// mid-write damages the file (new bytes over an old tail) rather than destroying
+// it.  The truncate at the end drops that tail when the new content is shorter;
+// growth happens by writing.  fsync before the truncate makes a reported success
+// mean the bytes reached disk and not only the page cache.
+// Returns 0 on success, 1 when the open failed, 2 when the write, sync or
+// truncate failed -- each caller words its own error for each step.
+static int write_contents_in_place(const string& fullpath, const string& content) {
+  // 0666 matches ofstream's default: umask decides the resulting mode.
+  int fd = open(fullpath.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
+  if (fd < 0) return 1;
+  size_t done = 0;
+  bool ok = true;
+  while (done < content.size()) {
+    ssize_t n = write(fd, content.data() + done, content.size() - done);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ok = false;
+      break;
+    }
+    done += static_cast<size_t>(n);
+  }
+  // A short write leaves the untouched tail alone: truncating to what landed
+  // would discard bytes that are still recoverable.
+  if (ok && fsync(fd) != 0) ok = false;
+  if (ok && ftruncate(fd, static_cast<off_t>(done)) != 0) ok = false;
+  close(fd);
+  return ok ? 0 : 2;
+}
+
 map<string, string> FileSystemTools::write_file(const string& path, const string& content) {
   string fullpath = _get_fullpath(path);
 
@@ -1973,24 +2006,12 @@ map<string, string> FileSystemTools::write_file(const string& path, const string
   unescape_parameter_tags(writable_content);
   unescape_turn_tags(writable_content);
 
-  ofstream out_file(fullpath);
-  if (!out_file.is_open()) {
-    map<string, string> result;
-    result["status"] = "error";
-    result["error"] = "Failed to open file for writing: " + path;
-    log_diagnostic(result["error"], true /* logOnly */);
-    return result;
-  }
-
-  out_file << writable_content;
-  bool write_ok = !out_file.fail();  // Capture stream state BEFORE close() clears it
-  out_file.flush(); // Ensure data is written to disk immediately
-  out_file.close();
-
   map<string, string> result;
-  if (!write_ok) {
+  int rc = write_contents_in_place(fullpath, writable_content);
+  if (rc != 0) {
     result["status"] = "error";
-    result["error"] = "Write failed for file: " + path;
+    result["error"] = rc == 1 ? "Failed to open file for writing: " + path
+                              : "Write failed for file: " + path;
     log_diagnostic(result["error"], true /* logOnly */);
     return result;
   }
@@ -2085,23 +2106,14 @@ map<string, string> FileSystemTools::edit_file(const string& path, const string&
     return result;
   }
 
-  ofstream out_file(fullpath);
-  if (!out_file.is_open()) {
-    map<string, string> result;
-    result["status"] = "error";
-    result["error"] = "Failed to open file for writing after edit";
-    log_diagnostic(result["error"], true /* logOnly */);
-    return result;
-  }
-
-  out_file << content;
-  out_file.flush(); // Ensure data is written to disk immediately
-  out_file.close();
-
+  int rc = write_contents_in_place(fullpath, content);
   map<string, string> result;
-  if (!out_file) {
+  if (rc != 0) {
     result["status"] = "error";
-    result["error"] = "Write failed after edit for file: " + path;
+    // The stream state used to be checked after close(), which clears it -- a
+    // failed edit write could report success.  The helper reports per step.
+    result["error"] = rc == 1 ? "Failed to open file for writing after edit"
+                              : "Write failed after edit for file: " + path;
     log_diagnostic(result["error"], true /* logOnly */);
     return result;
   }
