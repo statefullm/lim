@@ -34,6 +34,11 @@ bool wait_for_server_ready(long timeout_ms = 15000);
 
 // --- Browser Connection ---
 bool check_browser_connected();
+// Connected browser pages that answer a display-sync request (LIM_TTS_SYNC),
+// read from the same /status check: 0 until one does -- an older server or a
+// page loaded before the handshake.  wait_display_synced fails open on it, so
+// a call is never held for a reply no page can send.
+extern int g_sync_clients;
 std::string get_viewer_url();
 int get_server_port();
 

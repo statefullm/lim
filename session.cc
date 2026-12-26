@@ -308,6 +308,12 @@ public:
     // pipe process (pipe-EOF ends the session), while a process started from
     // a tty that later loses it (SSH disconnect) must persist, not quit.
     stdin_was_tty_ = isatty(STDIN_FILENO);
+    // LIM_TTS_SYNC: a tool call waits for the browser to catch up before it
+    // runs (see process_tool_call).  Default on -- the hold only ever fires
+    // with audio on, so it costs nothing where nobody is listening; set
+    // LIM_TTS_SYNC=0 to let calls overlap the narration.
+    const char* tts_sync_env = getenv("LIM_TTS_SYNC");
+    tts_sync_ = (tts_sync_env == nullptr || strcmp(tts_sync_env, "0") != 0);
   }
 
   bool run();
@@ -323,6 +329,8 @@ private:
   string cd_path_;
   bool restore_checkpoints_ = false;  // /load <path> --checkpoints
   bool audio_on_ = false;  // /audio <on|off>
+  // LIM_TTS_SYNC: hold a tool call until the browser has caught up.
+  bool tts_sync_ = false;
   // Temporary mute: a Ctrl+C during the audio paused the server's
   // speech (audio_on_ stays true; the unspoken remainder is held); the
   // next generate_response reopens it before its text (a /continue that
@@ -335,6 +343,10 @@ private:
   // remainder) instead of "on" (release it unspoken).  A /continue with
   // nothing to resume reopens the speech itself and does not set this.
   bool audio_resume_ = false;
+  // A tool call a Ctrl+C paused during its LIM_TTS_SYNC hold, before it was
+  // dispatched: /continue runs exactly this call (gen_result_ still describes
+  // it) and carries the chain on.  Cleared by the resume and by any reset.
+  bool held_call_pending_ = false;
   // Track if the previous turn was a manual save, so /quit can skip redundant auto-save
   bool prev_was_save_ = false;
   // The startup session divider is deferred until the first prompt or /load
@@ -1050,6 +1062,7 @@ private:
 
     state_.partial_tool_text.clear();
     state_.tool_interrupt_pending = false;
+    held_call_pending_ = false;  // a /clear, /undo or restore abandons the pause
     state_.thinking_block_open = false;
     state_.interrupted_checkpoint_idx = -1;
     state_.rs_checkpoint_saved_this_turn = false;
@@ -1620,6 +1633,7 @@ bool ChatSession::feed_new_user_turn(const string& input) {
 bool ChatSession::feed_user_message(const string& input) {
   // If user provides regular input (not "continue"), clear any pending tool interrupt state.
   if (!state_.auto_continue) state_.tool_interrupt_pending = false;
+  if (!state_.auto_continue) held_call_pending_ = false;  // a new prompt abandons a paused call
   if (!state_.auto_continue) state_.partial_tool_text.clear();  // abandoned partial would otherwise be prepended to the next executed call
   if (!state_.auto_continue) state_.thinking_block_open = false;
   if (!state_.auto_continue) {
@@ -2019,6 +2033,37 @@ bool ChatSession::process_tool_call() {
     // actual state (a non-lockstep FUNC_START skips the push), and forcing
     // true here would hide that and let the correction path roll back to a
     // slot that was never pushed.
+
+    // LIM_TTS_SYNC: run the call only once the browser has caught up -- the
+    // same gate the >>> prompt waits on, at a sync point instead of a turn
+    // end -- so the spoken preamble reaches the page (and is heard) before
+    // the tool's output starts.  A dead server or a closed gate fails open
+    // inside the wait.  Ahead of the logging below, so a pause returns to the
+    // prompt without having logged a call it did not run (the resume logs it
+    // once, when it does).
+    if (tts_sync_ && audio_on_ && !gen_result_.was_interrupted) {
+      if (wait_display_synced()) {
+        // Ctrl+C paused the turn during the hold: nothing has been dispatched,
+        // so this is a pause, not a cancellation -- return to the prompt with
+        // the call still pending (/continue runs it and carries on as if the
+        // wait had simply ended).  Mute the speech for the pause (the resume
+        // reopens it and re-speaks the held remainder), and end an /input batch
+        // on it.  No SEG_TURN_END: the turn continues after the resume, and a
+        // turn end here would collapse a think block the resumed generation
+        // carries on inside (as generate_response skips it for every return
+        // that a tool call continues).  A call already EXECUTING is a
+        // different case: that interrupt cancels it through the tool executor's
+        // own path.
+        held_call_pending_ = true;
+        temp_mute_audio();
+        if (input_active_) input_batch_stop_ = true;
+        state_.prev_was_interrupted = true;
+        state_.auto_continue = false;
+        state_.reincarnate_mode = false;
+        state_.thinking_block_open = gen_result_.was_in_thinking_block;
+        return false;
+      }
+    }
 
     // Log the assistant's preamble text (text before the tool call) so it
     // appears in the chat log just like it does in the browser.
@@ -4100,6 +4145,19 @@ bool ChatSession::run() {
       // suppression).  With nothing to resume the audio branch below
       // reopens the speech at the prompt instead.
       if (audio_on_ && audio_suppressed_) audio_resume_ = true;
+      if (held_call_pending_) {
+        // A Ctrl+C paused the turn during a LIM_TTS_SYNC hold, before the call
+        // was dispatched: run that call now.  gen_result_ still describes it,
+        // so process_tool_call dispatches exactly the one that was waiting and
+        // feeds its result; no generation runs first, because the model has
+        // already produced this call.  The chain then continues as it would
+        // have without the pause (the executor's own auto-continue).
+        held_call_pending_ = false;
+        diag("Resuming held tool call...", "\033[1;33m");
+        if (process_tool_call()) continue;
+        if (state_.tool_correction_mode && handle_tool_correction()) continue;
+        continue;  // an ejection ends the turn: back to the prompt
+      }
       if (state_.tool_interrupt_pending) {
         state_.prev_was_interrupted = false;
         diag("Resuming after tool interruption...", "\033[1;33m");

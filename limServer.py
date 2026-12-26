@@ -25,9 +25,11 @@ FIFO_PATH = os.path.join(LIM_CONFIG_DIR, "lim.fifo")
 
 # The server -> lim event FIFO: one byte written when the browser reports
 # a turn's last paragraph displayed (or a fail-open resolves the wait;
-# see _turn_displayed_notify); lim blocks on a read of it to defer the
-# >>> prompt (no polling).  Only used while audio is on (lim sends the
-# request only then).
+# see _turn_displayed_notify), or when everything released so far has
+# reached its page for a tool call waiting on the speech (LIM_TTS_SYNC;
+# see _sync_request).  lim blocks on a read of it to defer the >>> prompt
+# (no polling).  Only used while audio is on (lim sends the request only
+# then).
 EVENTS_PATH = os.path.join(LIM_CONFIG_DIR, "lim.events")
 
 # The browser -> lim command FIFO: the viewer's audio requests, relayed
@@ -130,10 +132,11 @@ def allowed_ws_origins():
 # reserved zero byte -- the payload offset must be even for the browser's
 # Int16Array view -- then int16-LE mono samples; the browser's Web Audio
 # plays them, the server does no playback of its own).  The browser ->
-# server uplink is
-# one text message type, "D<n>" (the n-th turn's last paragraph has
-# reached the page -- at the browser's playback pace, not the wire's;
-# see _turn_displayed_notify).
+# server uplink is two text message types: "D<n>" (the n-th turn's last
+# paragraph has reached the page -- at the browser's playback pace, not
+# the wire's; see _turn_displayed_notify) and "S" (everything released so
+# far has reached the page -- the answer to a tool call's display-sync
+# request; see _sync_request).
 SEG_RELOAD     = '\x01'
 SEG_LLM_TEXT   = '\x02'
 SEG_TOOL_LABEL = '\x03'
@@ -163,6 +166,12 @@ CMD_AUDIO_ON  = '\x15'
 CMD_AUDIO_OFF = '\x16'
 SEG_PREFIXES = (SEG_RELOAD, SEG_LLM_TEXT, SEG_TOOL_LABEL, SEG_HTML,
                 SEG_SPEED, SEG_THINK, SEG_TURN_END, SEG_AUDIO, SEG_NOTIFY)
+# An internal hold item, never on the wire: lim's mid-turn display-sync
+# request (LIM_TTS_SYNC -- the SEG_AUDIO 'sync' control).  It is queued in
+# the hold in FIFO order so the open paragraph ahead of it is released as a
+# final paragraph first, and the wait arms only once every preceding
+# paragraph has been sent.
+HOLD_SYNC = 'sync'
 
 # ---------------------------------------------------------------------------
 # Spoken audio: server-side TTS, client-side playback and pacing
@@ -235,6 +244,15 @@ SEG_PREFIXES = (SEG_RELOAD, SEG_LLM_TEXT, SEG_TOOL_LABEL, SEG_HTML,
 # _pending_signal), so the 120 s backstop arms without waiting for the
 # unspoken remainder's synthesis -- the prompt always returns on its
 # own (lim mirrors the bound locally; see wait_prompt_ready).
+#
+# The tool-call sync (LIM_TTS_SYNC, default on) is the same handshake at a
+# sync point instead of a turn end: lim's SEG_AUDIO 'sync' control is queued in
+# the hold behind whatever it still holds (the open paragraph goes out as a
+# final paragraph), then the browsers are asked and the "S" uplink resolves
+# lim's wait once everything released so far has reached the page -- the
+# spoken preamble finishes before the tool runs (see _sync_request).  With
+# the default LIM_TTS_SYNC=0 the thinking and the tools keep running while
+# the audio plays.
 #
 # Audio is per-session: lim asserts off at session start (a fresh
 # process silences a server left on by a crashed predecessor) and on
@@ -560,9 +578,18 @@ def _flush_hold():
     """Fail-open release: broadcast everything held, verbatim, in order,
     unspoken, and empty the hold.  Used on /audio off and lim exit.
     The browser's queue (the already-sent, earlier paragraphs) must be
-    flushed BEFORE this runs -- the queue content precedes the hold's."""
+    flushed BEFORE this runs -- the queue content precedes the hold's.
+    A queued display-sync request is not a segment: it is answered here
+    (nothing is held back by speech any more) instead of broadcast."""
     global _turn_broadcast
     for seg_type, payload in _hold:
+        if seg_type == HOLD_SYNC:
+            # The drain never reached this request, so no wait is armed for
+            # it -- but lim blocks on its reply either way.  Answer it here
+            # rather than dropping it (a byte with nobody waiting is drained
+            # by lim's next wait, the cancelled-wait rule).
+            _write_displayed(sync_reply=True)
+            continue
         _broadcast(seg_type, payload)
         if seg_type == SEG_TURN_END:
             _turn_broadcast += 1
@@ -692,12 +719,20 @@ async def _release(queue):
     turn's audio).  An LLM run with no blank line holds an open
     paragraph: while the run is still streaming (nothing held behind it)
     the release waits for more text; once the run closes (a later
-    segment -- turn end, a tool call -- follows) its remainder is the
-    final paragraph, sent like any other."""
+    segment -- turn end, a tool call, a display-sync request -- follows)
+    its remainder is the final paragraph, sent like any other."""
     global _preempt, _turn_broadcast, _paused, _cont_ends
     loop = asyncio.get_running_loop()
     while _hold:
         seg_type, payload = _hold[0]
+        if seg_type == HOLD_SYNC:
+            # lim's mid-turn display-sync request: everything ahead of it
+            # has gone out (the open paragraph was flushed as a final
+            # paragraph -- this item is what closed the run), so ask the
+            # browser for the caught-up reply before lim runs its tool.
+            _hold.pop(0)
+            _sync_request()
+            continue
         if seg_type != SEG_LLM_TEXT:
             _broadcast(seg_type, payload)
             if seg_type == SEG_TURN_END:
@@ -834,6 +869,7 @@ def _audio_flush():
     if _displayed_pending >= 0:
         _displayed_pending = -1
         _write_displayed()
+    _resolve_sync()  # a held tool call is released with the queue
     _broadcast(SEG_AUDIO, 'flush')
     _flush_hold()
 
@@ -861,6 +897,7 @@ def _audio_off():
     if _displayed_pending >= 0:
         _displayed_pending = -1
         _write_displayed()
+    _resolve_sync()  # a held tool call is released with the queue
     _broadcast(SEG_AUDIO, 'off')
     _flush_hold()
     _broadcast_audio_state()  # gate closed: the icon hides
@@ -1050,6 +1087,17 @@ _turn_broadcast = 0      # SEG_TURN_ENDs actually sent to a browser (lags
 _displayed_pending = -1  # the turn whose last paragraph the browser is due
                          # to report, or -1
 _displayed_early = -1    # a "D<n>" that arrived before its SEG_NOTIFY
+# The mid-turn display-sync wait (LIM_TTS_SYNC): armed when lim holds a tool
+# call for the speech, answered by the browser's "S" uplink once everything
+# released so far has reached its page.  Never armed at the same time as a
+# turn's wait (lim waits on one or the other), but kept as its own flag so
+# neither can resolve the other's reply.
+_sync_pending = False
+# Connected tabs that announced they answer the sync request ("Scap" on
+# open).  A wait is armed only while at least one can answer it: a tab loaded
+# before display-sync existed can never send "S", and arming for it would
+# stall every tool call until the backstop.
+_sync_clients = 0
 # Backstop for a browser that is connected but frozen (a background tab
 # the OS has stopped running): it can never report, so a one-shot timer
 # resolves the wait on its own (no polling -- the timer IS the trigger).
@@ -1057,18 +1105,24 @@ _displayed_early = -1    # a "D<n>" that arrived before its SEG_NOTIFY
 # exercise it at seconds instead of minutes).
 DISPLAYED_TIMEOUT = int(os.environ.get('LIM_DISPLAYED_TIMEOUT', '120'))
 _displayed_timer = None  # the in-flight backstop task (cancelled on resolve)
+_sync_timer = None       # the display-sync backstop (same bound, same rule)
 
 
-def _write_displayed():
+def _write_displayed(sync_reply=False):
     """One byte on lim.events: wake lim's blocking read (which defers the
-    >>> prompt).  A byte with no reader (lim gone) is EPIPE, swallowed;
-    a stale byte (a cancelled wait) is drained by lim's next wait.  Every
-    resolution of the wait funnels through here, so the backstop timer is
-    cancelled here too."""
-    global _displayed_timer
-    if _displayed_timer is not None:
-        _displayed_timer.cancel()
-        _displayed_timer = None
+    >>> prompt, or a tool call waiting for the speech).  A byte with no
+    reader (lim gone) is EPIPE, swallowed; a stale byte (a cancelled wait)
+    is drained by lim's next wait.  Every resolution of either wait
+    funnels through here; `sync_reply` marks a tool call's reply, so it is
+    that wait's backstop -- not the prompt's -- that is cancelled: one
+    wait's resolution must never disarm the other's bound."""
+    global _displayed_timer, _sync_timer
+    if sync_reply:
+        timer, _sync_timer = _sync_timer, None
+    else:
+        timer, _displayed_timer = _displayed_timer, None
+    if timer is not None:
+        timer.cancel()
     if _events_fd is None:
         return
     try:
@@ -1144,6 +1198,50 @@ def _turn_displayed_notify():
             _displayed_timeout(_turn_count))
 
 
+async def _sync_timeout():
+    """The display-sync backstop fires: the browser never reported, so
+    resolve lim's wait (fail open to the tool call) if it is still armed."""
+    global _sync_pending
+    await asyncio.sleep(DISPLAYED_TIMEOUT)
+    if _sync_pending:
+        _resolve_sync()
+
+
+def _resolve_sync():
+    """End an armed display-sync wait.  Idempotent: a fail-open that lands
+    after the reply already came writes nothing."""
+    global _sync_pending
+    if not _sync_pending:
+        return
+    _sync_pending = False
+    _write_displayed(sync_reply=True)
+
+
+def _sync_request():
+    """lim's mid-turn display-sync request (LIM_TTS_SYNC) dequeued and every
+    preceding paragraph sent: the tool call waits until the browser has
+    displayed everything so far, at its own playback pace -- the same
+    handshake as a turn's wait, minus the turn end.  Fail open when nothing
+    can hold text back: no browser connected, or the gate closed (every
+    paragraph went out plain and is already on the page) or held by an
+    interrupt's pause (its remainder waits for a resume that cannot come
+    while lim is blocked here), or no connected tab that can answer (a page
+    loaded before display-sync existed).  Otherwise ask the browsers and
+    arm the wait: the first "S" uplink resolves it (the server's backstop
+    bounds a frozen tab)."""
+    global _sync_pending, _sync_timer
+    if not clients or not _sync_clients or not _audio_on or _paused:
+        # Answer this request at once (an off that already answered it
+        # leaves its extra byte for lim's next drain, which drops stale
+        # replies before writing a request -- the cancelled-wait rule).
+        _resolve_sync()
+        _write_displayed(sync_reply=True)
+        return
+    _broadcast(SEG_AUDIO, 'sync')
+    _sync_pending = True
+    _sync_timer = asyncio.ensure_future(_sync_timeout())
+
+
 def _on_browser_displayed(n):
     """The browser's "D<n>" uplink (websocket_handler): the n-th turn's
     last paragraph has reached its page.  Consume the matching pending
@@ -1157,6 +1255,16 @@ def _on_browser_displayed(n):
         _write_displayed()
     elif _displayed_pending < 0 and n == _turn_count:
         _displayed_early = n
+
+
+def _on_browser_sync():
+    """The browser's "S" uplink: everything released so far has reached its
+    page, so lim's held tool call may run.  The first reply wins -- one
+    caught-up tab releases lim, a lagging second one is not waited for.  A
+    reply with nothing armed is dropped (a lagging second tab, or a wait the
+    backstop already ended)."""
+    if _sync_pending:
+        _resolve_sync()
 
 
 async def _fifo_consumer(queue):
@@ -1185,7 +1293,18 @@ async def _fifo_consumer(queue):
             pairs, _pending_type = _split_segments(text, _pending_type)
             for seg_type, payload in pairs:
                 if seg_type == SEG_AUDIO:
-                    if payload in ('on', 'off', 'pause', 'resume', 'flush'):
+                    if payload == 'sync':
+                        # lim's mid-turn display-sync request (LIM_TTS_SYNC):
+                        # queued in the hold, not applied here, so the open
+                        # paragraph ahead of it is released as a final
+                        # paragraph first and the wait arms once every
+                        # preceding paragraph has been sent.  Deliberately no
+                        # _pending_signal control for it: the request must
+                        # not ride on the remainder's synthesis, but neither
+                        # may it arm before that synthesis has gone out.
+                        _hold_append(HOLD_SYNC, '')
+                        await _release(queue)
+                    elif payload in ('on', 'off', 'pause', 'resume', 'flush'):
                         await _on_audio_toggle(payload, queue)
                     # else: a spurious \x08 inside LLM text (see the
                     # segment protocol) -- ignore it, keep the state.
@@ -1331,7 +1450,11 @@ async def websocket_handler(request):
         print(f"[WARNING] Rejected WebSocket connection with missing/invalid token from {request.remote}")
         return web.Response(status=403, text="Invalid or missing token")
 
-    global _displayed_pending
+    global _displayed_pending, _sync_clients
+    # This connection's sync capability, announced by the page on open: a
+    # tab loaded before display-sync existed can never answer "S", and a wait
+    # armed for it would stall every tool call until the backstop.
+    announced_sync = False
     ws = web.WebSocketResponse(heartbeat=10)  # Enable ping/pong every 10 seconds to prevent timeout
     await ws.prepare(request)
     clients.add(ws)
@@ -1343,6 +1466,7 @@ async def websocket_handler(request):
     if _displayed_pending >= 0:
         _displayed_pending = -1
         _write_displayed()
+    _resolve_sync()
 
     # Replay last speed message so late-connecting browsers see context info.
     if _last_speed[0]:
@@ -1369,11 +1493,14 @@ async def websocket_handler(request):
         pass
 
     try:
-        # The browser sends two message types: "D<n>" (the n-th turn's
-        # last paragraph has reached its page -- the turn-displayed
-        # uplink, _on_browser_displayed) and "Aon"/"Aoff" (the speaker
-        # icon was clicked: applied here at once, and relayed to lim so
-        # its audio_on_ and log converge -- see _write_audio_request).
+        # The browser sends five message types: "D<n>" (the n-th turn's last
+        # paragraph has reached its page -- the turn-displayed uplink,
+        # _on_browser_displayed), "S" (everything released so far has
+        # reached its page -- a tool call's display-sync reply,
+        # _on_browser_sync), "Scap" (this page answers those requests, sent
+        # once on open), and "Aon"/"Aoff" (the speaker icon was clicked:
+        # applied here at once, and relayed to lim so its audio_on_ and log
+        # converge -- see _write_audio_request).
         # Exact matches only, so a malformed or future uplink is
         # ignored.  The loop blocks until the connection closes, which
         # drives the finally below.
@@ -1385,6 +1512,16 @@ async def websocket_handler(request):
                     _on_browser_displayed(int(msg.data[1:]))
                 except ValueError:
                     pass  # malformed uplink: ignore it
+            elif msg.data == 'S':
+                # The mid-turn display-sync reply (lim's tool call waits on
+                # it -- see _sync_request).
+                _on_browser_sync()
+            elif msg.data == 'Scap':
+                # This page answers display-sync requests: count it while it
+                # is connected (see _sync_clients).
+                if not announced_sync:
+                    announced_sync = True
+                    _sync_clients += 1
             elif msg.data == 'Aon':
                 # Apply here as well as relaying to lim: the gate is what
                 # paces the text (each paragraph is released only after its
@@ -1403,18 +1540,32 @@ async def websocket_handler(request):
     finally:
         clients.discard(ws)
         _update_browser_ready()
+        if announced_sync:
+            _sync_clients -= 1
         # The last browser left while a display wait is in flight: no
         # uplink will come (the fail-open resolves the prompt).
         if _displayed_pending >= 0 and not clients:
             _displayed_pending = -1
             _write_displayed()
+        if not clients:
+            # The last tab left while a display-sync request is in flight:
+            # answer the armed wait, and one still queued in the hold (the
+            # drain has not reached it) -- lim blocks on the byte either way.
+            _resolve_sync()
+            if any(seg_type == HOLD_SYNC for seg_type, _ in _hold):
+                _write_displayed(sync_reply=True)
 
     return ws
 
 async def status_handler(request):
-    """HTTP endpoint to check if browser is connected (for main.cc to query)."""
+    """HTTP endpoint to check if browser is connected (for main.cc to query).
+
+    `sync_clients` is the number of connected pages that answer a display-sync
+    request: lim reads it from this same check and holds a tool call for the
+    speech only while at least one can answer (LIM_TTS_SYNC)."""
     connected = len(clients) > 0
-    return web.json_response({"connected": connected, "clients": len(clients)})
+    return web.json_response({"connected": connected, "clients": len(clients),
+                              "sync_clients": _sync_clients})
 
 
 async def audio_state_handler(request):
@@ -1425,6 +1576,7 @@ async def audio_state_handler(request):
         "turn_count": _turn_count,
         "displayed_pending": _displayed_pending,
         "displayed_early": _displayed_early,
+        "sync_pending": _sync_pending,
     })
 
 async def serve_viewer(request):

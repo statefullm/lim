@@ -77,11 +77,14 @@
         /*  without audio -- exactly as a closed server gate would be; a     */
         /*  device problem never wedges the display.                         */
         /*                                                                    */
-        /*  The one uplink (the old render-chunk uplink stays gone): "D<n>"  */
-        /*  -- the n-th turn's last paragraph has reached this page (n =     */
-        /*  the SEG_TURN_ENDs seen; the server counts the same way).  The    */
-        /*  server's reply byte on lim.events is what defers lim's >>>       */
-        /*  prompt, so the terminal and the page never fall out of step.     */
+        /*  The uplink (the old render-chunk uplink stays gone) is two       */
+        /*  messages: "D<n>" -- the n-th turn's last paragraph has reached   */
+        /*  this page (n = the SEG_TURN_ENDs seen; the server counts the     */
+        /*  same way) -- and "S" -- everything released so far has reached   */
+        /*  this page (the answer to a tool call's display-sync request).    */
+        /*  The server's reply byte on lim.events is what defers lim's >>>   */
+        /*  prompt, or a tool call held for the speech (LIM_TTS_SYNC), so    */
+        /*  the terminal and the page never fall out of step.                */
         /* ------------------------------------------------------------------ */
         const AUDIO_MIN_GAP = 0.5;  // seconds between paragraphs
         // Backlog bounds: NON-held queued playback over
@@ -126,6 +129,9 @@
                                     // to reach the page: D<audioDisplayTurn>
                                     // is owed (turnDisplayedDue: when it is due)
         let audioTurnCount = 0;     // SEG_TURN_ENDs seen (the n in "D<n>")
+        let audioSyncOwed = false;  // lim holds a tool call for the speech:
+                                    // "S" is owed once nothing queued or
+                                    // in flight is left to display
         let pendingAudioPcm = null; // the binary frame awaiting its SEG_AUDIO_PARA
         let audioHintShown = false; // the one-time "click to enable" status hint
         let audioStateSynced = false; // the first SEG_AUDIO_STATE of this
@@ -251,6 +257,24 @@
             }
         }
 
+        // Both owed uplinks are answered at the same moments -- whenever the
+        // page catches up with what was sent (a paragraph displayed, a
+        // fail-open release): the owed "D<n>" (this turn's last paragraph)
+        // and, when lim holds a tool call for the speech (LIM_TTS_SYNC), the
+        // owed "S" (nothing queued and nothing in flight is left).
+        function pumpDisplayOwed() {
+            if (turnDisplayedDue()) sendTurnDisplayed(audioDisplayTurn);
+            if (audioSyncOwed && audioQueue.length === 0 && !audioCurrent)
+                sendAudioSynced();
+        }
+
+        // The other uplink: everything released so far has reached the page,
+        // so lim's held tool call may run.
+        function sendAudioSynced() {
+            audioSyncOwed = false;
+            if (wsConn && wsConn.readyState === 1) wsConn.send('S');
+        }
+
         function scheduleAudioItem(item) {
             const ctx = audioCtx;
             const gap = (audioNextStart > 0) ? AUDIO_MIN_GAP : 0;
@@ -316,8 +340,8 @@
                     audioPlaying = null;
                 }
                 // This paragraph has reached the page (its audio may still
-                // be playing): the owed turn may be done.
-                if (turnDisplayedDue()) sendTurnDisplayed(audioDisplayTurn);
+                // be playing): the owed uplinks may be answered.
+                pumpDisplayOwed();
             }, delayMs);
         }
 
@@ -348,12 +372,12 @@
                     displayParagraph(item.text);
                     item.shown = true;
                 }
-                if (turnDisplayedDue()) sendTurnDisplayed(audioDisplayTurn);
+                pumpDisplayOwed();
             }
             // Queue drained (or the in-flight paragraph is the owed turn's
             // last, already displayed -- the prompt follows the display,
             // not the playback, as with a closed gate).
-            if (turnDisplayedDue()) sendTurnDisplayed(audioDisplayTurn);
+            pumpDisplayOwed();
         }
 
         // The interrupted-turn hold (SEG_AUDIO pause): stop and KEEP the
@@ -403,6 +427,7 @@
             audioPaused = false;
             audioHeldCount = 0;  // the hold is released with the queue
             audioDisplayTurn = -1;
+            audioSyncOwed = false;  // the server resolves lim's wait itself
             if (audioCurrentTimer) { clearTimeout(audioCurrentTimer); audioCurrentTimer = null; }
             killLiveSource();
             audioPlaying = null;
@@ -474,15 +499,31 @@
                          ' paragraph(s) released as text (held prefix ' +
                          start + ' kept)');
             setStatus('Audio backlog released as text', 'connected');
-            if (turnDisplayedDue()) sendTurnDisplayed(audioDisplayTurn);
+            pumpDisplayOwed();
         }
 
         function onBrowserAudioControl(cmd) {
             if (cmd === 'pause') audioPause();
             else if (cmd === 'resume') audioResume();
             else if (cmd === 'off' || cmd === 'flush') audioFlush();
+            else if (cmd === 'sync') onBrowserSyncRequest();
             // 'on': nothing to do -- the SEG_AUDIO_STATE replay drives the
             // icon, and queued pairs (if any) are already pumping.
+        }
+
+        // lim holds a tool call for the speech (LIM_TTS_SYNC): answer as soon
+        // as everything released so far is on the page -- now when the gate
+        // is closed or locked (nothing is paced, so nothing is outstanding)
+        // or when no paragraph is queued, otherwise when the last one
+        // displays (pumpDisplayOwed).  The gate test is audioGateOn(), the
+        // same one the pacing uses: a local mute or a suspended context is
+        // already caught up and must answer at once.
+        function onBrowserSyncRequest() {
+            if (!audioGateOn() || (audioQueue.length === 0 && !audioCurrent)) {
+                sendAudioSynced();
+                return;
+            }
+            audioSyncOwed = true;
         }
 
         function onBrowserTurnEnd() {
@@ -505,8 +546,9 @@
         /*    \x02 = LLM text   -> rendered through marked.parse()
         /*    \x03 = Tool label -> inserted as raw HTML
         /*    \x04 = Other HTML -> inserted as raw HTML (results, user input, etc.)
-        /*    \x08 = audio command (payload on/off/pause/resume/flush) -> the
-        /*         playback queue (the server's speech gate, mirrored)
+        /*    \x08 = audio command (payload on/off/pause/resume/flush/sync) ->
+        /*         the playback queue (the server's speech gate, mirrored;
+        /*         'sync' is lim's tool-call display-sync request)
         /*    \x13 = audio state (payload "on"/"off") -> speaker icon in the
         /*         status bar, shown while the speech is audible
         /*    \x14 = spoken paragraph -> the playback queue (its text, paired
@@ -2730,6 +2772,11 @@
 
             ws.onopen = () => {
                 setStatus(speedInfo || 'Ready', 'connected');
+                // Announce that this page answers display-sync requests
+                // (lim's held tool calls, LIM_TTS_SYNC): a tab loaded before
+                // they existed can never answer "S", so the server holds a
+                // wait only while at least one connected page can.
+                if (ws.readyState === 1) ws.send('Scap');
             };
 
             ws.onmessage = (event) => {

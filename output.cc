@@ -2,6 +2,7 @@
 #include "parsers.h"
 #include "tokens.h"
 #include "network.h"
+#include "server.h"
 #include "signals.h"
 #include <cstdio>
 #include <cstdlib>
@@ -454,28 +455,52 @@ static bool poll_prompt_ready() {
   return interrupted;
 }
 
-bool wait_prompt_ready() {
+// The shared body of the display waits (wait_prompt_ready /
+// wait_display_synced): drop a stale reply left by a cancelled wait -- a
+// Ctrl+C that ends one leaves its request in flight, and the server's
+// later reply would otherwise satisfy this wait's poll before its own can
+// -- drained BEFORE the request is written, so this wait's own reply can
+// never be among the dropped bytes (the server cannot have answered a
+// request not yet written).  The request then rides the main FIFO behind
+// the item that triggers it: when the server's in-order consumer dequeues
+// it, that item has already been processed, and the consumer answers with
+// one byte on lim.events, which wakes the poll.
+static bool write_request_and_poll(const string& request) {
   if (!should_output_to_browser() || ensure_events_fd() < 0) return false;
 
   char c;
-
-  // Drop a stale reply left by a cancelled wait: a Ctrl+C that ends the
-  // wait leaves the request in flight, the server replies to it later,
-  // and the byte would otherwise satisfy this wait's poll before this
-  // turn's reply can.  Drained BEFORE the request below is written, so
-  // this wait's own reply can never be among the dropped bytes (the
-  // server cannot have replied to a request not yet written).
   while (read(events_fd, &c, 1) > 0) { }
-
-  // The request rides the main FIFO behind the item that triggers it (the
-  // turn's last segment), so when the server's in-order consumer dequeues
-  // it, that item has already been processed (the whole turn released to
-  // the browser); the server then writes one byte on lim.events, which
-  // wakes the poll below.
-  const char notify = SEG_TURN_NOTIFY;
-  pipe_write(&notify, 1);
+  pipe_write(request.data(), request.size());
 
   return poll_prompt_ready();
+}
+
+bool wait_prompt_ready() {
+  return write_request_and_poll(string(1, SEG_TURN_NOTIFY));
+}
+
+// The mid-turn display sync (LIM_TTS_SYNC).  The request is an audio
+// control rather than a segment type of its own: nothing along the wire
+// renders it, and \x08 sits inside the range fifo_safe sanitizes, so model
+// text cannot forge one.  The server queues it behind whatever it still
+// holds -- the open paragraph ahead of it goes out as a final paragraph --
+// and answers once the browser has displayed everything released so far.
+bool wait_display_synced() {
+  // Fail open when no page can answer (g_sync_clients, read from the /status
+  // check that runs each turn): a request then sits unanswered until the
+  // bound expires, stalling every call for the length of a narration nobody
+  // is going to hear.
+  if (g_sync_clients <= 0) {
+    static bool warned = false;
+    if (!warned) {
+      warned = true;
+      diag("LIM_TTS_SYNC: no browser page can answer a display-sync request "
+           "(restart the browser server and reload the viewer); tool calls "
+           "will not wait for the audio.", "\033[33m");
+    }
+    return false;
+  }
+  return write_request_and_poll(string(1, SEG_AUDIO) + "sync");
 }
 
 bool wait_prompt_inflight() {

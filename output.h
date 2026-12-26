@@ -81,6 +81,16 @@ void stream_audio(const std::string& state);  // state: "on"/"off"/"pause"/"resu
 // decides what, if anything, that cancels -- e.g. the audio tail of a
 // completed spoken turn).
 bool wait_prompt_ready();
+// The mid-turn twin of wait_prompt_ready (LIM_TTS_SYNC): the same handshake
+// at a sync point instead of a turn end, so a tool call waits for the
+// spoken preamble to reach the page before its output starts.  The request
+// is an audio control ("sync"), which the server queues behind whatever it
+// still holds -- the open paragraph goes out first -- and answers once the
+// browser has displayed everything released so far.  Same wake set, bound,
+// and return contract (true when a Ctrl+C ended the wait; the caller decides
+// what that cancels -- as at the prompt it does not cancel the turn).  No-op
+// with browser output off.
+bool wait_display_synced();
 // The in-flight twin of wait_prompt_ready: the request (SEG_TURN_NOTIFY)
 // is already on the wire -- a wait cancelled by Ctrl+C left it in flight
 // behind the held remainder -- so no new one is written (a second one

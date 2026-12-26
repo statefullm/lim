@@ -448,6 +448,8 @@ bool wait_for_server_ready(long timeout_ms) {
 
 // --- Browser Connection Status Checking ---
 
+int g_sync_clients = 0;  // see server.h
+
 bool check_browser_connected() {
   int sock = socket(AF_INET, SOCK_STREAM, 0);
   if (sock < 0) return false;
@@ -476,6 +478,16 @@ bool check_browser_connected() {
     if (strstr(buffer, "\"connected\": true") != nullptr ||
         strstr(buffer, "\"connected\":true") != nullptr) {
       connected = true;
+    }
+    // The display-sync capability rides the same reply: a server that does
+    // not report it (or reports none) cannot have a page answer, so lim never
+    // holds a call for it.  Absent means an older server -- leave it at 0.
+    const char* sync = strstr(buffer, "\"sync_clients\"");
+    if (sync != nullptr) {
+      const char* digit = strchr(sync, ':');
+      g_sync_clients = digit ? atoi(digit + 1) : 0;
+    } else {
+      g_sync_clients = 0;
     }
   } else {
     close(sock);
