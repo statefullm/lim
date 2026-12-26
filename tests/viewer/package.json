@@ -1,0 +1,1 @@
+{"name":"lim-viewer-tests","private":true,"type":"module","scripts":{"test":"node run.mjs"},"dependencies":{"jsdom":"^31.0.1","ws":"^8.23.0"}}
