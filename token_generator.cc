@@ -150,6 +150,9 @@ TokenGenerator::Result TokenGenerator::generate() {
   bool was_interrupted = false;
   bool early_exit = false;
   bool stuck_in_tool_call = false;
+  // Tokens outside parameters when the guard tripped, held until generation
+  // ends: whether the call can be completed is only known there (see below).
+  int stuck_report = 0;
   bool ended_on_eog = false;
   // Thinking-simulation tripwire: set when the depth-matching scan finds a
   // nested OPEN think tag inside the still-open block (see the scan below).
@@ -909,9 +912,13 @@ TokenGenerator::Result TokenGenerator::generate() {
     // threshold passes without PARAM_START (or its bare-tag alias) or
     // FUNC_END, something is broken.
     if (tool_call_outside_param_count_ >= outside_param_limit) {
-      diag("System: Stuck generating tool call after " + std::to_string(tool_call_outside_param_count_) + " tokens outside parameters.", "\033[1;31m");
+      // Reported when generation ends rather than here: whether this call can
+      // be completed is decided after it ends (see the salvage below).
+      stuck_report = tool_call_outside_param_count_;
       // Preserved here rather than by the main loop's assistant logging, which
-      // runs after the correction cycle has replaced this generation.
+      // runs after the correction cycle has replaced this generation.  The
+      // salvage truncates whatever followed the last parameter out of the
+      // result text, so this is also where that tail survives.
       log_stuck_call(generated_text_, tool_call_outside_param_count_);
       stop_generation = 1;
       stuck_in_tool_call = true;
@@ -1381,14 +1388,23 @@ TokenGenerator::Result TokenGenerator::generate() {
         generated_text_.find(FUNC_START, next_open) == string::npos) {
       const size_t call_end = last_close + pe_len;
       if (validate_tool_call(generated_text_.substr(tool_start_, call_end - tool_start_))) {
-        diag("System: Tool call closed every parameter but not the function tag; completing it and executing.", "\033[1;33m");
         generated_text_.insert(call_end, FUNC_END);
         tool_end_ = call_end;
         generated_text_.resize(call_end + strlen(FUNC_END));
         trigger_tool_execution_ = true;
         stuck_in_tool_call = false;  // the call is complete: nothing is stuck
+        stuck_report = 0;
+        // The only record that LIM altered what the model wrote.
+        chat_log << "=== TOOL CALL completed without its closer; closer inserted, call executed ===\n\n";
+        chat_log.flush();
       }
     }
+  }
+
+  // The guard's verdict follows that outcome: a call completed above was never
+  // broken, so only an unsalvaged one is reported.
+  if (stuck_report > 0) {
+    diag("System: Stuck generating tool call after " + std::to_string(stuck_report) + " tokens outside parameters.", "\033[1;31m");
   }
 
   // Build result
