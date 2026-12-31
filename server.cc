@@ -173,7 +173,7 @@ static bool is_our_server_pid(pid_t pid) {
   // An empty cmdline (e.g. a zombie) has no argv[0] and fails here.
   {
     size_t j = 0;
-    while (j < n && buf[j] != '\0') j;
+    while (j < n && buf[j] != '\0') j++;
     const char* base = buf;
     for (size_t k = 0; k < j; k++)
       if (buf[k] == '/') base = buf + k + 1;
